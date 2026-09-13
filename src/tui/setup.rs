@@ -10,7 +10,7 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{List, ListItem, ListState, Paragraph, Wrap};
+use ratatui::widgets::{Block, List, ListItem, ListState, Paragraph, Wrap};
 use zeroize::Zeroizing;
 
 use crate::i18n::Strings;
@@ -101,6 +101,43 @@ impl SetupState {
     pub fn embedded(mut self) -> Self {
         self.embedded = true;
         self
+    }
+
+    /// The block a step draws itself in: a pane inside Settings, a modal on
+    /// its own before a vault exists.
+    ///
+    /// `modal` adds the vertical padding and the surface fill that make a box
+    /// read as a dialog floating over the app. That is right for first-run
+    /// setup, which *is* the whole screen, and wrong inside Settings, where
+    /// the user pressed Enter on a row in a tab and the chooser is that tab's
+    /// content.
+    fn surface(&self, title: &str) -> Block<'static> {
+        if self.embedded { widgets::panel(title) } else { widgets::modal(title) }
+    }
+
+    /// One step's worth of lines, filling the Settings pane or floating at
+    /// `width` on its own.
+    ///
+    /// `embedded` used to stop at the chrome decision in `render`, so every
+    /// step past it centred itself at a fixed width inside a tab that was
+    /// already narrower than that — a column of text with empty frame either
+    /// side.
+    #[allow(clippy::too_many_arguments, reason = "one step's geometry; the alternative is two near-identical call sites per step")]
+    fn render_step(
+        &self,
+        frame: &mut Frame,
+        area: Rect,
+        width: u16,
+        title: &str,
+        lines: Vec<Line<'static>>,
+        focus_row: usize,
+        strings: &Strings,
+    ) {
+        if self.embedded {
+            widgets::render_pane(frame, area, title, lines, focus_row, strings.terminal_too_small);
+        } else {
+            widgets::render_panel(frame, area, width, title, lines, focus_row, strings.terminal_too_small);
+        }
     }
 
     fn mode_available(&self, mode: AuthMode) -> bool {
@@ -294,20 +331,30 @@ impl SetupState {
     /// out by hand. The intro and the hint sit outside it, in bands of their
     /// own, so neither can be the thing that gets scrolled away.
     fn render_choose_mode(&self, frame: &mut Frame, area: Rect, strings: &Strings) {
-        let width = 76.min(area.width.saturating_sub(4)).max(widgets::MIN_PANEL_WIDTH);
-        // The whole body, not a capped 24 rows. The cap looked like restraint
-        // and behaved like the original bug: on a 34-row terminal it held the
-        // panel to 24 and scrolled the fourth mode off a frame that had ten
-        // spare rows for it.
-        let height = area.height;
-        let rect = widgets::centered_rect(width, height, area);
+        // Inside Settings the tab *is* the box: the rect arrives already sized
+        // by the sidebar split, and centring a fixed 76 columns inside it put
+        // a column of text in the middle of a pane with empty frame either
+        // side. On its own, before a vault exists, the wizard is still a modal
+        // floating in the whole terminal.
+        let rect = if self.embedded {
+            area
+        } else {
+            // The whole body, not a capped 24 rows. The cap looked like
+            // restraint and behaved like the original bug: on a 34-row
+            // terminal it held the panel to 24 and scrolled the fourth mode
+            // off a frame that had ten spare rows for it.
+            let width = 76.min(area.width.saturating_sub(4)).max(widgets::MIN_PANEL_WIDTH);
+            widgets::centered_rect(width, area.height, area)
+        };
         if widgets::render_if_too_small(frame, rect, widgets::MIN_PANEL_WIDTH, widgets::MIN_PANEL_HEIGHT, strings.terminal_too_small) {
             return;
         }
 
-        let block = widgets::modal(strings.setup_title);
+        let block = self.surface(strings.setup_title);
         let inner = block.inner(rect);
-        widgets::clear_surface(frame, rect);
+        if !self.embedded {
+            widgets::clear_surface(frame, rect);
+        }
         frame.render_widget(block, rect);
 
         let footer = Line::from(match &self.error {
@@ -387,7 +434,7 @@ impl SetupState {
             Line::from(Span::styled(strings.setup_recovery_hint, Style::default().fg(theme::hint()))),
         ];
         let focus_row = lines.len() - 1;
-        widgets::render_panel(frame, area, 70, strings.setup_recovery_title, lines, focus_row, strings.terminal_too_small);
+        self.render_step(frame, area, 70, strings.setup_recovery_title, lines, focus_row, strings);
     }
 
     fn render_password(&self, frame: &mut Frame, area: Rect, strings: &Strings) {
@@ -408,7 +455,7 @@ impl SetupState {
         // The focused field, so a wrapped label or a long error can never
         // scroll the box the user is typing into off screen.
         let focus_row = usize::from(self.focus_confirm);
-        widgets::render_panel(frame, area, 64, mode_title(self.mode, strings), lines, focus_row, strings.terminal_too_small);
+        self.render_step(frame, area, 64, mode_title(self.mode, strings), lines, focus_row, strings);
     }
 
     fn render_totp_enroll(&self, frame: &mut Frame, area: Rect, strings: &Strings) {
@@ -428,7 +475,7 @@ impl SetupState {
             .constraints([Constraint::Length(4), Constraint::Length(qr_height), Constraint::Length(4)])
             .split(area);
 
-        let block = widgets::modal(mode_title(self.mode, strings));
+        let block = self.surface(mode_title(self.mode, strings));
         frame.render_widget(Paragraph::new(top).wrap(Wrap { trim: true }).block(block), chunks[0]);
         frame.render_widget(Paragraph::new(qr), chunks[1]);
 
@@ -438,7 +485,7 @@ impl SetupState {
         } else {
             bottom.push(Line::from(Span::styled(strings.tf_verify_hint, Style::default().fg(theme::hint()))));
         }
-        frame.render_widget(Paragraph::new(bottom).block(widgets::modal("")), chunks[2]);
+        frame.render_widget(Paragraph::new(bottom).block(self.surface("")), chunks[2]);
     }
 }
 
@@ -683,6 +730,57 @@ mod tests {
                     width,
                     height
                 );
+            }
+        }
+    }
+
+    fn draw_rows(state: &mut SetupState, width: u16, height: u16) -> Vec<String> {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("test backend");
+        terminal.draw(|frame| state.render(frame, frame.area(), &EN)).expect("render");
+        let cells: Vec<String> = terminal.backend().buffer().content().iter().map(|c| c.symbol().to_string()).collect();
+        cells.chunks(width as usize).map(|row| row.concat()).collect()
+    }
+
+    /// Inside Settings the chooser is the content of the tab the user is
+    /// already in, so it fills the rect it was handed. It used to centre
+    /// itself at a fixed 76 columns regardless — a column of text with empty
+    /// frame either side, reading as a dialog that opened over the app.
+    #[test]
+    fn the_embedded_chooser_fills_the_pane_it_was_given() {
+        let width = 100u16;
+        let rows = draw_rows(&mut SetupState::new(true).embedded(), width, 30);
+        let border = rows.iter().find(|r| r.contains('\u{256d}')).expect("the chooser's top border");
+        assert!(border.starts_with('\u{256d}'), "the pane starts at the left edge: {border:?}");
+        assert!(border.ends_with('\u{256e}'), "and ends at the right one: {border:?}");
+    }
+
+    /// And first-run setup is untouched: there the wizard *is* the screen, so
+    /// it still floats centred with the frame either side of it.
+    #[test]
+    fn first_run_setup_still_floats_in_the_frame() {
+        let width = 100u16;
+        let rows = draw_rows(&mut SetupState::new(true), width, 30);
+        let border = rows.iter().find(|r| r.contains('\u{256d}')).expect("the chooser's top border");
+        assert!(!border.starts_with('\u{256d}'), "the modal is inset, not flush: {border:?}");
+    }
+
+    /// Whichever presentation it is in, a mode that can be selected has to be
+    /// one the user could read first.
+    #[test]
+    fn every_security_mode_survives_being_embedded() {
+        for (width, height) in [(100, 24), (76, 20), (56, 16)] {
+            for (index, mode) in MODES.iter().enumerate() {
+                let mut state = SetupState::new(true).embedded();
+                while state.selected < index {
+                    press(&mut state, KeyCode::Down);
+                }
+                while state.selected > index {
+                    press(&mut state, KeyCode::Up);
+                }
+                let rendered = draw(&mut state, width, height);
+                assert!(rendered.contains(mode_title(*mode, &EN)), "{width}x{height}: mode {index} is selectable but not on screen");
             }
         }
     }

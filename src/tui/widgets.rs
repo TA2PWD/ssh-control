@@ -335,6 +335,20 @@ pub fn render_panel(
     render_panel_with(frame, area, width, title, lines, focus_row, too_small_message, |block| block);
 }
 
+/// `render_panel`'s embedded twin: the same scrolling, clamping content, but
+/// filling the rect it was given instead of floating centred inside it.
+///
+/// `panel` rather than `modal`, and no `clear_surface`: a pane is not an
+/// overlay. `modal`'s vertical padding and surface fill are what make a box
+/// read as a dialog that opened *over* the app, which is exactly the wrong
+/// thing to say about the content of a tab the user is already in.
+pub fn render_pane(frame: &mut Frame, area: Rect, title: &str, lines: Vec<Line<'static>>, focus_row: usize, too_small_message: &str) {
+    if render_if_too_small(frame, area, MIN_PANEL_WIDTH, MIN_PANEL_HEIGHT, too_small_message) {
+        return;
+    }
+    render_lines_scrolled(frame, area, title, lines, focus_row, panel(""), true);
+}
+
 /// `render_panel`, letting the caller restyle the block it built.
 ///
 /// A closure rather than more parameters: the two screens that need this want

@@ -608,6 +608,34 @@ mod tests {
         assert_eq!(theme, Theme::Light);
     }
 
+    /// The chooser replaces the tab's content and leaves the sidebar beside
+    /// it, rather than floating over the app as a dialog. It used to centre
+    /// itself at a fixed 76 columns inside a pane already narrower than that.
+    #[test]
+    fn the_mode_chooser_becomes_the_security_tab_with_the_sidebar_still_beside_it() {
+        let width = 100u16;
+        let mut s = state();
+        while s.tab != Tab::Security {
+            press(&mut s, KeyCode::Right);
+        }
+        press(&mut s, KeyCode::Enter);
+        assert!(s.security_setup.is_some(), "Enter opens the chooser");
+
+        let mut terminal = Terminal::new(TestBackend::new(width, 30)).expect("test backend");
+        terminal.draw(|frame| s.render(frame, frame.area(), &EN)).expect("render");
+        let cells: Vec<String> = terminal.backend().buffer().content().iter().map(|c| c.symbol().to_string()).collect();
+        let rows: Vec<String> = cells.chunks(width as usize).map(|row| row.concat()).collect();
+
+        let screen = rows.concat();
+        assert!(screen.contains(EN.settings_tab_language), "the sidebar is still there");
+        assert!(screen.contains(setup::mode_title(AuthMode::Password, &EN)), "and the chooser is the pane");
+
+        // The chooser's own border reaches the right edge of the frame: it is
+        // filling the content rect rather than floating inside it.
+        let border = rows.iter().find(|r| r.trim_end().ends_with('\u{256e}')).expect("a top border");
+        assert!(border.ends_with('\u{256e}'), "{border:?}");
+    }
+
     /// Every tab has to stay reachable by walking right — a new one inserted
     /// mid-cycle is exactly how that breaks.
     #[test]
