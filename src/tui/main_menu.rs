@@ -507,7 +507,7 @@ impl MainMenuState {
         let ListStatus { connecting, live, message } = status;
         let visible = self.visible_indices(servers, sort);
         let filter_shown = self.typing || !self.filter.is_empty();
-        let body = chrome::render(frame, area, strings.main_menu_title, self.footer(sort, connecting.is_some(), message, filter_shown, strings), strings);
+        let body = chrome::render(frame, area, strings.main_menu_title, self.footer(connecting.is_some(), message, filter_shown, strings), strings);
 
         // The detail pane is the answer to a list of one server filling a
         // 200-column frame with nothing in it. It is dropped rather than
@@ -578,7 +578,24 @@ impl MainMenuState {
 
         let title = list_title_with_position(strings.main_menu_title, self.selected, visible.len());
         let empty = if servers.is_empty() { strings.main_menu_empty } else { strings.main_menu_no_match };
-        widgets::render_list(frame, list_area, &title, items, &mut self.list_state, Some(empty), None, true);
+        // The order rides the list panel's own top-right border, so it stays
+        // clear of the detail pane beside it and out of the status bar, where
+        // it was one more line competing with the filter box and the hint.
+        // Spelled out where there is room, bare where there is not: the `o`
+        // binding in the hint is what says the bare word is an order.
+        let label = sort_label(sort, strings);
+        let spelled = format!("{}{label}", strings.main_menu_sort_prefix);
+        widgets::render_list_with_status(
+            frame,
+            list_area,
+            &title,
+            &[&spelled, label],
+            items,
+            &mut self.list_state,
+            Some(empty),
+            None,
+            true,
+        );
         render_list_scrollbar(frame, list_area, self.selected, visible.len());
 
         if let Some(detail_area) = detail_area {
@@ -678,9 +695,13 @@ impl MainMenuState {
     }
 
     /// The status bar's contents. Built here rather than in `chrome` because
-    /// every line of it is this screen's: its filter box, its sort order, its
-    /// transient status, its keybindings.
-    fn footer(&self, sort: ServerSort, connecting: bool, status: Option<&str>, filter_shown: bool, strings: &Strings) -> Vec<Line<'static>> {
+    /// every line of it is this screen's: its filter box, its transient
+    /// status, its keybindings.
+    ///
+    /// The sort order is not among them any more — it is state describing the
+    /// list, so it rides the list panel's own border. The `o` binding that
+    /// cycles it stays in the hint, which is where bindings live.
+    fn footer(&self, connecting: bool, status: Option<&str>, filter_shown: bool, strings: &Strings) -> Vec<Line<'static>> {
         let mut help_text = Vec::new();
 
         if filter_shown {
@@ -695,14 +716,6 @@ impl MainMenuState {
 
         if let Some(s) = status {
             help_text.push(Line::from(Span::styled(s.to_string(), Style::default().fg(theme::warning()))));
-        }
-        // Which order is in force has to be visible, or `o` reorders the list
-        // with nothing on screen saying why.
-        if !self.typing {
-            help_text.push(Line::from(Span::styled(
-                format!("{}{}", strings.main_menu_sort_prefix, sort_label(sort, strings)),
-                Style::default().fg(theme::hint()),
-            )));
         }
         // While a connect is in flight the only key that does anything is the
         // one that abandons it, so that is the only one offered — the rest of
@@ -1248,6 +1261,60 @@ mod tests {
         let rendered = render_wide(&mut MainMenuState::new(), &[], 100, 20);
         assert!(rendered.contains(EN.main_menu_empty.trim_start_matches('(').split(' ').next().expect("a word")));
         assert!(!rendered.contains(widgets::SELECT_MARKER.trim()), "nothing is selected, so nothing is marked");
+    }
+
+    /// Rows at a chosen width and sort order, for the assertions that are
+    /// about one particular row of the frame — a border, specifically.
+    fn render_rows_at(servers: &[ServerEntry], sort: ServerSort, width: u16) -> Vec<String> {
+        let mut state = MainMenuState::new();
+        let mut terminal = Terminal::new(TestBackend::new(width, 16)).expect("test backend");
+        terminal.draw(|frame| state.render(frame, frame.area(), servers, sort, ListStatus::default(), &EN)).expect("render");
+        let cells: Vec<String> = terminal.backend().buffer().content().iter().map(|c| c.symbol().to_string()).collect();
+        cells.chunks(width as usize).map(|row| row.concat()).collect()
+    }
+
+    /// The order is state describing the list, so it rides the list panel's
+    /// own top border — to the right of the counter, never through it — rather
+    /// than taking a status-bar row from the filter box and the hint.
+    #[test]
+    fn the_sort_order_rides_the_list_border_beside_the_counter() {
+        let entries = tagged();
+        let rows = render_rows_at(&entries, ServerSort::Name, 100);
+        let border = rows.iter().find(|r| r.contains('\u{256d}')).expect("the list panel's top border");
+
+        let counter_at = border.find('(').expect("the (x/y) counter is on the same row");
+        let order_at = border.find(&format!("{}{}", EN.main_menu_sort_prefix, sort_label(ServerSort::Name, &EN))).expect("so is the order");
+        assert!(order_at > counter_at, "the order is right of the counter, not drawn through it: {border:?}");
+
+        // And it follows `o`.
+        let by_tag = render_rows_at(&entries, ServerSort::Tag, 100);
+        let tag_border = by_tag.iter().find(|r| r.contains('\u{256d}')).expect("the top border");
+        assert!(tag_border.contains(sort_label(ServerSort::Tag, &EN)), "{tag_border:?}");
+        assert!(!tag_border.contains(sort_label(ServerSort::Name, &EN)), "one order at a time");
+    }
+
+    /// Both titles share one border row and ratatui overlaps rather than
+    /// truncates, so a right-hand title that does not fit would be drawn
+    /// straight through the counter. It has to disappear instead — and the
+    /// counter, which says where you are in the list, is the one that stays.
+    #[test]
+    fn a_narrow_list_drops_the_order_rather_than_overlapping_the_counter() {
+        let entries = tagged();
+        let spelled = format!("{}{}", EN.main_menu_sort_prefix, sort_label(ServerSort::Name, &EN));
+
+        // Wide enough for the bare label but not the spelled-out form.
+        let rows = render_rows_at(&entries, ServerSort::Name, 33);
+        let border = rows.iter().find(|r| r.contains('\u{256d}')).expect("the top border");
+        assert!(!border.contains(&spelled), "{border:?}");
+        assert!(border.contains(sort_label(ServerSort::Name, &EN)), "the bare label still fits: {border:?}");
+        assert!(border.contains("(1/4)"), "and the counter survives either way: {border:?}");
+
+        // Narrower still, and the order goes entirely. The counter says where
+        // you are in the list, so it is the one that stays.
+        let rows = render_rows_at(&entries, ServerSort::Name, 22);
+        let border = rows.iter().find(|r| r.contains('\u{256d}')).expect("the top border");
+        assert!(!border.contains(sort_label(ServerSort::Name, &EN)), "{border:?}");
+        assert!(border.contains("(1/4)"), "{border:?}");
     }
 
     #[test]

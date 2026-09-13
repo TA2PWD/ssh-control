@@ -410,6 +410,13 @@ pub fn hint_line(hint: &str) -> Line<'static> {
     Line::from(spans)
 }
 
+/// Whether both border titles fit on one row: the two padded titles plus the
+/// two corner columns the border spends.
+fn status_title_fits(title: &str, status: &str, width: u16) -> bool {
+    let needed = pad_title(title).chars().count() + pad_title(status).chars().count() + 2;
+    needed <= width as usize
+}
+
 /// The marker beside a selected row. Paired with `theme::selection()`, and the
 /// half of the pair that still works with no colour at all.
 pub const SELECT_MARKER: &str = "\u{258c} ";
@@ -432,6 +439,40 @@ pub fn render_list(
     footer: Option<Line<'static>>,
     focused: bool,
 ) {
+    render_list_with_status(frame, area, title, &[], items, state, empty_message, footer, focused);
+}
+
+/// `render_list` with a second, right-aligned title on the same border row —
+/// for state that describes the list rather than a key that acts on it.
+///
+/// It belongs on the panel and not in the status bar, where it was competing
+/// with the filter box, a transient message and the keybindings for the same
+/// few rows: a sort order is not a binding, and it reads better attached to
+/// the thing it describes.
+///
+/// **It is dropped rather than overlapped when the panel is too narrow.** Both
+/// titles share one border row and ratatui draws them independently, so a right
+/// title that does not fit is drawn straight *through* the `(x/y)` counter on
+/// the left rather than being truncated. `pad_title` puts a space either side
+/// of each, so two fitted titles are always at least two columns apart.
+///
+/// `status` is therefore a list of candidates, longest first: the first one
+/// that fits is drawn, and if none does the border carries the title alone.
+/// That is what lets a narrow list say `name` where a wide one says
+/// `Sorted by: name`, without the caller having to measure a border it cannot
+/// see.
+#[allow(clippy::too_many_arguments)]
+pub fn render_list_with_status(
+    frame: &mut Frame,
+    area: Rect,
+    title: &str,
+    status: &[&str],
+    items: Vec<ListItem<'static>>,
+    state: &mut ListState,
+    empty_message: Option<&str>,
+    footer: Option<Line<'static>>,
+    focused: bool,
+) {
     // The hint rides the bottom border rather than sitting on a borderless row
     // beneath the panel. Outside it, the hint and the panel it belonged to had
     // different widths and different heights, and the settings tabs ended up
@@ -439,6 +480,10 @@ pub fn render_list(
     let block = match footer {
         Some(line) => focus_panel(title, focused).title_bottom(line),
         None => focus_panel(title, focused),
+    };
+    let block = match status.iter().find(|s| status_title_fits(title, s, area.width)) {
+        Some(status) => block.title_top(Line::from(Span::styled(pad_title(status), Style::default().fg(theme::text()))).right_aligned()),
+        None => block,
     };
     if let Some(message) = empty_message.filter(|_| items.is_empty()) {
         let inner = block.inner(area);
