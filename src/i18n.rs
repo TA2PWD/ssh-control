@@ -92,6 +92,14 @@ pub struct Strings {
     /// `field_jump_host` because that one carries the form's "(←/→)"
     /// hint, which means nothing on a card nobody can edit.
     pub detail_via_label: &'static str,
+    /// The card's word for the tag list. Separate from `field_tags` for the
+    /// same reason `detail_via_label` is separate: that one says "(comma
+    /// separated)", which is an instruction for a form, not a label for a
+    /// value already stored.
+    pub detail_tags_label: &'static str,
+    /// And for how it authenticates, for the same reason again —
+    /// `field_auth_type` carries the cycler's "(←/→)".
+    pub detail_auth_label: &'static str,
     pub sysinfo_cpu_label: &'static str,
     pub sysinfo_ram_label: &'static str,
     pub sysinfo_disk_label: &'static str,
@@ -387,6 +395,8 @@ pub static EN: Strings = Strings {
     auth_label_key: "key",
     auth_label_agent: "agent",
     detail_via_label: "via",
+    detail_tags_label: "Tags",
+    detail_auth_label: "Auth",
     sysinfo_cpu_label: "CPU",
     sysinfo_ram_label: "RAM",
     sysinfo_disk_label: "Disk",
@@ -654,6 +664,8 @@ pub static TR: Strings = Strings {
     auth_label_key: "anahtar",
     auth_label_agent: "ajan",
     detail_via_label: "üzerinden",
+    detail_tags_label: "Etiketler",
+    detail_auth_label: "Auth",
     sysinfo_cpu_label: "CPU",
     sysinfo_ram_label: "RAM",
     sysinfo_disk_label: "Depolama",
@@ -921,6 +933,8 @@ pub static ES: Strings = Strings {
     auth_label_key: "clave",
     auth_label_agent: "agente",
     detail_via_label: "vía",
+    detail_tags_label: "Etiquetas",
+    detail_auth_label: "Auth",
     sysinfo_cpu_label: "CPU",
     sysinfo_ram_label: "RAM",
     sysinfo_disk_label: "Disco",
@@ -1188,6 +1202,8 @@ pub static RU: Strings = Strings {
     auth_label_key: "ключ",
     auth_label_agent: "агент",
     detail_via_label: "через",
+    detail_tags_label: "Теги",
+    detail_auth_label: "Вход",
     sysinfo_cpu_label: "CPU",
     sysinfo_ram_label: "RAM",
     sysinfo_disk_label: "Диск",

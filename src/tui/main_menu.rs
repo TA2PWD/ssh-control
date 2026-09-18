@@ -75,10 +75,29 @@ fn detail_parts(entry: &ServerEntry, now: u64, strings: &Strings) -> Vec<String>
 }
 
 /// The list keeps at least this much before the detail pane is allowed to
-/// exist, and the pane itself is fixed: a card that grows with the frame just
-/// spreads four short lines across sixty columns.
+/// exist.
 const MIN_LIST_WIDTH: u16 = 52;
-const DETAIL_WIDTH: u16 = 40;
+/// And the card is never narrower than this, which is also the width it was
+/// pinned to. It stopped being right the moment the card grew past four short
+/// lines: it now carries the address, the tags, a script count and the whole
+/// of `format_system_info`, and a CPU model on its own is routinely longer
+/// than forty columns — so every one of them wrapped, on a 200-column frame
+/// with nothing else in it.
+const MIN_DETAIL_WIDTH: u16 = 40;
+/// Past this the card is spending columns the list would use better. A
+/// detail pane is a card, not a second screen.
+const MAX_DETAIL_WIDTH: u16 = 72;
+
+/// Two fifths of the frame, floored and capped, and never so wide that the
+/// list drops below `MIN_LIST_WIDTH`.
+///
+/// The threshold at which the pane appears is unchanged — at exactly
+/// `MIN_LIST_WIDTH + MIN_DETAIL_WIDTH` the fraction is below the floor, so it
+/// comes out at the same 40 columns it always did, and the detail *content*
+/// falls back onto the row below that exactly as before.
+fn detail_width(body_width: u16) -> u16 {
+    (body_width * 2 / 5).clamp(MIN_DETAIL_WIDTH, MAX_DETAIL_WIDTH).min(body_width.saturating_sub(MIN_LIST_WIDTH))
+}
 
 /// Everything the probe learned, one part per figure, in reading order.
 ///
@@ -513,11 +532,11 @@ impl MainMenuState {
         // 200-column frame with nothing in it. It is dropped rather than
         // squeezed below `MIN_LIST_WIDTH`: at that point the list itself
         // needs every column it can get.
-        let show_detail = body.width >= MIN_LIST_WIDTH + DETAIL_WIDTH && !visible.is_empty();
+        let show_detail = body.width >= MIN_LIST_WIDTH + MIN_DETAIL_WIDTH && !visible.is_empty();
         let (list_area, detail_area) = if show_detail {
             let columns = Layout::default()
                 .direction(Direction::Horizontal)
-                .constraints([Constraint::Min(MIN_LIST_WIDTH), Constraint::Length(DETAIL_WIDTH)])
+                .constraints([Constraint::Min(MIN_LIST_WIDTH), Constraint::Length(detail_width(body.width))])
                 .split(body);
             (columns[0], Some(columns[1]))
         } else {
@@ -632,22 +651,34 @@ impl MainMenuState {
             crate::config::AuthMethod::Agent => strings.auth_label_agent,
         };
 
+        // Every value is labelled. The card used to open with three
+        // unlabelled ones — a bold name, a bare `user@host:port` and a bare
+        // `[tag1, tag2]` — and left the reader to work out which was which,
+        // while labelling only the two fields further down.
+        //
+        // Labelling the address is also what lets it be split into its parts.
+        // `user@host:port` is the form the *row* needs, where one column has
+        // to carry the whole address; a card has a line for each.
         let mut lines = vec![
-            Line::from(Span::styled(entry.name.clone(), Style::default().fg(theme::accent()).add_modifier(Modifier::BOLD))),
-            Line::from(""),
-            // The address and how it authenticates on one line: the form's
-            // own auth label carries a "(←/→)" hint that means nothing on a
-            // card nobody can edit, and a new string for a word already on
-            // screen would be four translations for nothing.
             Line::from(vec![
-                Span::raw(address(entry)),
-                Span::styled(format!("  ·  {auth_label}"), Style::default().fg(theme::hint())),
+                label(strings.field_name),
+                Span::styled(entry.name.clone(), Style::default().fg(theme::accent()).add_modifier(Modifier::BOLD)),
             ]),
         ];
 
         if !entry.tags.is_empty() {
-            lines.push(Line::from(Span::styled(format!("[{}]", entry.tags.join(", ")), Style::default().fg(theme::warning()))));
+            lines.push(Line::from(vec![
+                label(strings.detail_tags_label),
+                // The capitalization the user typed, as everywhere else tags
+                // are shown; only tag *sorting* folds case.
+                Span::styled(entry.tags.join("  "), Style::default().fg(theme::warning())),
+            ]));
         }
+
+        lines.push(Line::from(vec![label(strings.field_host), Span::raw(entry.host.clone())]));
+        lines.push(Line::from(vec![label(strings.field_username), Span::raw(entry.username.clone())]));
+        lines.push(Line::from(vec![label(strings.field_port), Span::raw(entry.port.to_string())]));
+        lines.push(Line::from(vec![label(strings.detail_auth_label), Span::raw(auth_label)]));
         if let Some(ts) = entry.last_connected_unix {
             lines.push(Line::from(vec![
                 label(strings.last_connected_label),
@@ -1152,6 +1183,50 @@ mod tests {
             fetched_at_unix: 0,
         });
         entries
+    }
+
+    /// The pane was pinned at forty columns on every frame, so an address, a
+    /// tag list and a CPU model all wrapped on a 200-column terminal with
+    /// nothing else in it. It grows now — but never past the cap, and never
+    /// so far that the list drops below its own minimum.
+    #[test]
+    fn the_detail_pane_grows_with_the_frame_between_a_floor_and_a_cap() {
+        assert_eq!(detail_width(MIN_LIST_WIDTH + MIN_DETAIL_WIDTH), MIN_DETAIL_WIDTH, "the threshold width is unchanged");
+        assert!(detail_width(150) > MIN_DETAIL_WIDTH, "a wide frame gives the card room");
+        assert_eq!(detail_width(400), MAX_DETAIL_WIDTH, "but a card is not a second screen");
+
+        for width in (MIN_LIST_WIDTH + MIN_DETAIL_WIDTH)..400 {
+            let detail = detail_width(width);
+            assert!(detail >= MIN_DETAIL_WIDTH, "{width}: below the floor");
+            assert!(detail <= MAX_DETAIL_WIDTH, "{width}: past the cap");
+            assert!(width - detail >= MIN_LIST_WIDTH, "{width}: the list kept {} columns", width - detail);
+        }
+    }
+
+    /// The card opened with three unlabelled values — a bold name, a bare
+    /// `user@host:port` and a bare `[tag1, tag2]` — while labelling the two
+    /// fields below them, so the reader had to infer which was which.
+    #[test]
+    fn every_value_on_the_detail_card_is_labelled() {
+        let mut entries = tagged();
+        entries[0].port = 2222;
+        let rendered = render_wide(&mut MainMenuState::new(), &entries, 120, 24);
+
+        for label in [EN.field_name, EN.detail_tags_label, EN.field_host, EN.field_username, EN.field_port, EN.detail_auth_label] {
+            assert!(rendered.contains(&format!("{label}: ")), "{label:?} is missing from the card");
+        }
+        assert!(rendered.contains("2222"), "and the port is a value of its own now, not part of an address");
+    }
+
+    /// The narrow-terminal fallback is deliberately a different shape — one
+    /// dim line under the row — and stays unlabelled. Labels there would cost
+    /// the columns the values need.
+    #[test]
+    fn the_narrow_row_fallback_keeps_its_unlabelled_shape() {
+        let entries = tagged();
+        let line = detail_parts(&entries[0], 0, &EN).join("  |  ");
+        assert!(!line.contains(&format!("{}: ", EN.field_host)), "{line}");
+        assert!(!line.contains(&format!("{}: ", EN.detail_auth_label)), "{line}");
     }
 
     /// A machine with an integrated adapter and two discrete cards used to

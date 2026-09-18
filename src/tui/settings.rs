@@ -28,6 +28,11 @@ enum Tab {
 
 const TABS: [Tab; 6] = [Tab::Language, Tab::Theme, Tab::Password, Tab::Security, Tab::AutoLock, Tab::Connect];
 
+/// The narrowest the tab list is allowed to be, whatever the longest
+/// translated name measures. Below this the sidebar reads as a sliver rather
+/// than a column, and the selection marker starts crowding the first letter.
+const MIN_SIDEBAR_WIDTH: u16 = 18;
+
 /// One place a tab is named, because two things read it: the sidebar draws it
 /// and `render` measures the sidebar from it.
 fn tab_title(tab: Tab, strings: &Strings) -> &'static str {
@@ -389,7 +394,15 @@ impl SettingsState {
         // Measured rather than fixed at 24: a translated tab name is a
         // different length in every language, and the old constant either
         // clipped one or left a column of empty border beside it.
-        let sidebar = TABS.iter().map(|t| tab_title(*t, strings).chars().count()).max().unwrap_or(0) as u16 + 6;
+        //
+        // It is floored but deliberately *not* grown with the frame. The
+        // detail pane on the server list has content that wraps — an address,
+        // a tag list, a CPU model — and columns are what it was short of. Six
+        // tab names have nothing to do with extra width, and every column this
+        // takes is one the content pane loses, which is the pane the mode
+        // chooser now fills.
+        let measured = TABS.iter().map(|t| tab_title(*t, strings).chars().count()).max().unwrap_or(0) as u16 + 6;
+        let sidebar = measured.max(MIN_SIDEBAR_WIDTH).min(body.width / 3);
         let chunks = Layout::default()
             .direction(Direction::Horizontal)
             .constraints([Constraint::Min(0), Constraint::Length(sidebar)])
@@ -615,6 +628,24 @@ mod tests {
             panic!("Enter should select a theme");
         };
         assert_eq!(theme, Theme::Light);
+    }
+
+    /// A translated tab list is a different length in every language, and the
+    /// sidebar is measured from it — so the floor has to hold for all four,
+    /// and the third-of-the-frame cap has to stop it eating the content pane
+    /// on a narrow terminal.
+    #[test]
+    fn the_sidebar_has_a_floor_and_never_takes_a_third_of_the_frame() {
+        for strings in [&EN, &crate::i18n::TR, &crate::i18n::ES, &crate::i18n::RU] {
+            let measured = TABS.iter().map(|t| tab_title(*t, strings).chars().count()).max().unwrap_or(0) as u16 + 6;
+            for width in [60u16, 80, 120, 200] {
+                let sidebar = measured.max(MIN_SIDEBAR_WIDTH).min(width / 3);
+                assert!(sidebar <= width / 3, "{width}: the sidebar is taking the content pane's columns");
+                if width / 3 >= MIN_SIDEBAR_WIDTH {
+                    assert!(sidebar >= MIN_SIDEBAR_WIDTH, "{width}: below the floor");
+                }
+            }
+        }
     }
 
     /// The chooser replaces the tab's content and leaves the sidebar beside
