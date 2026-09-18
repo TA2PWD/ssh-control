@@ -300,6 +300,15 @@ impl SettingsState {
             KeyCode::Backspace => {
                 self.active_pw_buffer_mut().pop();
             }
+            // The binding that always arrives. Without the keyboard
+            // enhancement flags a terminal sends `Ctrl+Enter` as a plain `CR`
+            // (#38), indistinguishable from `Enter`, so the arm below it can
+            // never match and the one binding the hint advertised for saving
+            // did nothing. It sits above the `Char` arm deliberately: with
+            // `CONTROL` held this is a command, not a letter to type.
+            KeyCode::Char('s' | 'S') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                return self.submit_password(strings);
+            }
             KeyCode::Char(c) => {
                 self.active_pw_buffer_mut().push(c);
             }

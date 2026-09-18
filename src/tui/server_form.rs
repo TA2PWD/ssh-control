@@ -220,8 +220,15 @@ impl ServerFormState {
         self.error = None;
         match key.code {
             KeyCode::Esc => return FormOutcome::Cancel,
-            KeyCode::Tab => self.move_focus(1),
-            KeyCode::BackTab => self.move_focus(-1),
+            // The binding that always arrives. Without the keyboard
+            // enhancement flags a terminal sends `Ctrl+Enter` as a plain `CR`
+            // (#38), indistinguishable from `Enter`, so the arm below it can
+            // never match and the one binding the hint advertised for saving
+            // did nothing. It sits above the `Char` arm deliberately: with
+            // `CONTROL` held this is a command, not a letter to type.
+            KeyCode::Char('s' | 'S') if key.modifiers.contains(KeyModifiers::CONTROL) => return self.submit(strings),
+            KeyCode::Tab | KeyCode::Down => self.move_focus(1),
+            KeyCode::BackTab | KeyCode::Up => self.move_focus(-1),
             KeyCode::Left if self.focus == Field::AuthType => self.cycle_auth_kind(false),
             KeyCode::Right if self.focus == Field::AuthType => self.cycle_auth_kind(true),
             KeyCode::Left if self.focus == Field::JumpHost => self.cycle_jump_host(false),
@@ -559,6 +566,57 @@ mod tests {
         panic!("{field:?} is not in the focus order");
     }
 
+    /// `Ctrl+Enter` was the one binding the hint advertised for saving, and it
+    /// is the one binding that never arrives: without the keyboard enhancement
+    /// flags a terminal sends it as a plain `CR`, so the guarded arm cannot
+    /// match and the plain-`Enter` arm moves to the next field instead (#38).
+    ///
+    /// `Ctrl+S` is deliverable everywhere, and it has to save from *any*
+    /// field — saving only from the last one is what already worked.
+    #[test]
+    fn ctrl_s_saves_from_any_field() {
+        for field in [Field::Name, Field::Host, Field::Username] {
+            let mut state = ServerFormState::new_add(&[]);
+            state.name = "box".into();
+            state.host = "example.com".into();
+            state.username = "root".into();
+            // The agent kind is the one that needs no credential field filled
+            // in, so the only thing under test is where the focus was.
+            tab_to(&mut state, Field::AuthType);
+            state.handle_key(KeyEvent::from(KeyCode::Right), &EN);
+            state.handle_key(KeyEvent::from(KeyCode::Right), &EN);
+            tab_to(&mut state, field);
+
+            let outcome = state.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL), &EN);
+            assert!(matches!(outcome, FormOutcome::Submit(_)), "{field:?} should have saved");
+        }
+    }
+
+    /// And it is a command rather than a letter: a field taking text must not
+    /// end up with an `s` in it.
+    #[test]
+    fn ctrl_s_is_not_typed_into_the_field() {
+        let mut state = ServerFormState::new_add(&[]);
+        tab_to(&mut state, Field::Name);
+        state.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL), &EN);
+        assert_eq!(state.name, "", "Ctrl+S is a binding, not input");
+    }
+
+    /// `Shift+Tab` does not reach every terminal either, and without `Up` the
+    /// only way back to an earlier field was tabbing forward through the whole
+    /// form and wrapping around.
+    #[test]
+    fn up_and_down_move_between_fields() {
+        let mut state = ServerFormState::new_add(&[]);
+        let first = state.focus;
+        state.handle_key(KeyEvent::from(KeyCode::Down), &EN);
+        let second = state.focus;
+        assert_ne!(second, first, "Down moves forward");
+
+        state.handle_key(KeyEvent::from(KeyCode::Up), &EN);
+        assert_eq!(state.focus, first, "and Up comes back");
+    }
+
     /// The issue's acceptance criterion: the field taking keystrokes must be on
     /// screen. Before this the form was drawn full height and the bottom fields
     /// were silently cut off, so focus could sit on a field nobody could see.
@@ -573,16 +631,30 @@ mod tests {
         assert!(!rendered.contains(EN.field_name), "the top of the form has scrolled off");
     }
 
+    /// The panel's own top border, where the scroll markers live. The whole
+    /// buffer will not do: the status bar's hint names the ↑/↓ keys, so a
+    /// search over every row cannot tell a marker from a keybinding.
+    fn border_row(state: &ServerFormState, width: u16, height: u16) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("test backend");
+        terminal.draw(|frame| state.render(frame, frame.area(), &EN)).expect("render");
+        let cells: Vec<String> = terminal.backend().buffer().content().iter().map(|c| c.symbol().to_string()).collect();
+        cells
+            .chunks(width as usize)
+            .map(|row| row.concat())
+            .find(|row| row.contains('\u{256d}'))
+            .expect("the form panel's top border")
+    }
+
     /// Scrolled content is only honest if the frame says there is more.
     #[test]
     fn a_clamped_form_says_there_is_more_above() {
         let mut state = ServerFormState::new_add(&[]);
         tab_to(&mut state, Field::Password);
-        assert!(render(&state, 60, 7).contains('↑'));
+        assert!(border_row(&state, 60, 7).contains('↑'));
 
         let fits = ServerFormState::new_add(&[]);
-        let full = render(&fits, 60, 20);
-        assert!(!full.contains('↑') && !full.contains('↓'), "a form that fits gets no arrows");
+        let full = border_row(&fits, 60, 20);
+        assert!(!full.contains('↑') && !full.contains('↓'), "a form that fits gets no arrows: {full:?}");
     }
 
     /// Below the minimum there is no honest way to draw the form, so it says so

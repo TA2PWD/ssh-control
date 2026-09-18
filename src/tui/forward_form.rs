@@ -124,8 +124,15 @@ impl ForwardFormState {
         self.error = None;
         match key.code {
             KeyCode::Esc => return ForwardFormOutcome::Cancel,
-            KeyCode::Tab => self.move_focus(1),
-            KeyCode::BackTab => self.move_focus(-1),
+            // The binding that always arrives. Without the keyboard
+            // enhancement flags a terminal sends `Ctrl+Enter` as a plain `CR`
+            // (#38), indistinguishable from `Enter`, so the arm below it can
+            // never match and the one binding the hint advertised for saving
+            // did nothing. It sits above the `Char` arm deliberately: with
+            // `CONTROL` held this is a command, not a letter to type.
+            KeyCode::Char('s' | 'S') if key.modifiers.contains(KeyModifiers::CONTROL) => return self.submit(strings),
+            KeyCode::Tab | KeyCode::Down => self.move_focus(1),
+            KeyCode::BackTab | KeyCode::Up => self.move_focus(-1),
             KeyCode::Left if self.focus == Field::Kind => self.cycle_kind(false),
             KeyCode::Right if self.focus == Field::Kind => self.cycle_kind(true),
             KeyCode::Enter if key.modifiers.contains(KeyModifiers::CONTROL) => return self.submit(strings),
