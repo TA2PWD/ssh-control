@@ -177,6 +177,13 @@ pub struct FileBrowserState {
     show_hidden: bool,
     pub status: Option<String>,
     pub progress: Option<TransferProgress>,
+    /// The inline "go to path" field, open on the focused pane.
+    ///
+    /// A field rather than a `Screen` of its own, for the reason
+    /// `ScriptRunState::save_path` is one: both panes have to stay visible
+    /// behind it, and a screen would mean pushing this whole state aside and
+    /// putting it back — along with the live SFTP session it belongs to.
+    path_input: Option<String>,
 }
 
 pub enum FileBrowserOutcome {
@@ -200,6 +207,7 @@ impl FileBrowserState {
             show_hidden: false,
             status: None,
             progress: None,
+            path_input: None,
         };
         state.reload_local();
         state
@@ -241,6 +249,29 @@ impl FileBrowserState {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> FileBrowserOutcome {
+        // The prompt owns every key while it is open, including `q`, `j`, `t`
+        // and `.` — a path is text, and a directory called `quarterly` must
+        // not close the screen, move the selection or start a transfer on the
+        // way in. Same rule as the run log's save prompt.
+        if let Some(path) = &mut self.path_input {
+            match key.code {
+                KeyCode::Char(c) => path.push(c),
+                KeyCode::Backspace => {
+                    path.pop();
+                }
+                KeyCode::Esc => self.path_input = None,
+                KeyCode::Enter => {
+                    let path = self.path_input.take().unwrap_or_default();
+                    let path = path.trim().to_string();
+                    if !path.is_empty() {
+                        return self.go_to(path);
+                    }
+                }
+                _ => {}
+            }
+            return FileBrowserOutcome::None;
+        }
+
         match key.code {
             KeyCode::Tab | KeyCode::BackTab => {
                 self.focus = self.focus.other();
@@ -271,6 +302,13 @@ impl FileBrowserState {
                 self.reload_local();
                 FileBrowserOutcome::RefreshRemote
             }
+            // Prefilled with where the pane already is, so it is an edit
+            // rather than a retype — which is the difference between reaching
+            // a sibling directory and reaching `/`.
+            KeyCode::Char('g') => {
+                self.path_input = Some(self.pane(self.focus).cwd.clone());
+                FileBrowserOutcome::None
+            }
             KeyCode::Char('t') | KeyCode::F(5) => FileBrowserOutcome::Transfer,
             KeyCode::Char('?') => FileBrowserOutcome::Help,
             KeyCode::Esc | KeyCode::Char('q') => FileBrowserOutcome::Back,
@@ -297,6 +335,30 @@ impl FileBrowserState {
             }
             Side::Remote => FileBrowserOutcome::OpenRemote(remote_join(&self.remote.cwd, &name)),
         }
+    }
+
+    /// Jumps the focused pane to a typed path.
+    ///
+    /// The local side resolves synchronously through `reload_local`, which is
+    /// also what reports a path that does not exist: it sets that pane's error
+    /// and leaves the other one alone, exactly as a denied listing does. The
+    /// remote side leaves as an `OpenRemote`, the outcome `Enter` and
+    /// `Backspace` already use, so a failure there is handled by the code that
+    /// already handles one.
+    fn go_to(&mut self, path: String) -> FileBrowserOutcome {
+        match self.focus {
+            Side::Local => {
+                self.local.enter(path);
+                self.reload_local();
+                FileBrowserOutcome::None
+            }
+            Side::Remote => FileBrowserOutcome::OpenRemote(path),
+        }
+    }
+
+    /// Whether the path prompt currently owns the keyboard.
+    pub fn path_input(&self) -> Option<&str> {
+        self.path_input.as_deref()
     }
 
     fn go_up(&mut self) -> FileBrowserOutcome {
@@ -345,7 +407,16 @@ impl FileBrowserState {
         if let Some(status) = &self.status {
             footer.push(Line::from(Span::styled(status.clone(), Style::default().fg(theme::warning()))));
         }
-        footer.push(widgets::hint_line(strings.file_browser_hint));
+        // The prompt takes the hint's place while it is open: those keys are
+        // not live, and a hint advertising `t: transfer` while `t` is being
+        // typed into a path is the footer lying about what the keyboard does.
+        match &self.path_input {
+            Some(path) => footer.push(Line::from(vec![
+                Span::styled(strings.file_browser_path_prompt, Style::default().fg(theme::accent())),
+                Span::raw(format!("{path}_")),
+            ])),
+            None => footer.push(widgets::hint_line(strings.file_browser_hint)),
+        }
         let body = chrome::render(frame, area, strings.file_browser_title, footer, strings);
 
         let panes = Layout::default()
@@ -556,6 +627,89 @@ mod tests {
         assert_eq!(remote_parent("/srv/www/html"), "/srv/www");
         assert_eq!(remote_parent("/srv/www/"), "/srv");
         assert_eq!(remote_parent("/"), "/");
+    }
+
+    fn type_path(state: &mut FileBrowserState, text: &str) {
+        for c in text.chars() {
+            press(state, KeyCode::Char(c));
+        }
+    }
+
+    /// Reaching `/opt` used to mean pressing Backspace until the pane landed
+    /// on the root and then walking back down. A path the user already knows
+    /// should be typeable.
+    #[test]
+    fn a_typed_path_jumps_the_remote_pane_there() {
+        let mut state = browser();
+        state.focus = Side::Remote;
+        press(&mut state, KeyCode::Char('g'));
+
+        // Prefilled with where the pane already is, so it is an edit.
+        assert_eq!(state.path_input(), Some("/srv"));
+        for _ in 0.."/srv".len() {
+            press(&mut state, KeyCode::Backspace);
+        }
+        type_path(&mut state, "/opt");
+
+        match press(&mut state, KeyCode::Enter) {
+            FileBrowserOutcome::OpenRemote(path) => assert_eq!(path, "/opt"),
+            _ => panic!("Enter on the path prompt should list the typed path"),
+        }
+        assert_eq!(state.path_input(), None, "the prompt closes on submit");
+    }
+
+    /// The local side resolves synchronously, and a path that does not exist
+    /// shows on that pane rather than tearing the screen down — the same
+    /// treatment a denied listing gets.
+    #[test]
+    fn a_local_path_that_does_not_exist_shows_on_the_pane() {
+        let mut state = browser();
+        press(&mut state, KeyCode::Char('g'));
+        for _ in 0..state.local.cwd.len() {
+            press(&mut state, KeyCode::Backspace);
+        }
+        type_path(&mut state, "/no/such/directory/anywhere");
+        assert!(matches!(press(&mut state, KeyCode::Enter), FileBrowserOutcome::None));
+
+        assert!(state.local.error.is_some(), "the pane says why");
+        assert!(state.remote.error.is_none(), "and the other pane is untouched");
+    }
+
+    /// While the prompt is open every key is path text. A directory called
+    /// `quarterly` must not close the screen on its `q`, move the selection on
+    /// its `j`, or start a transfer on its `t`.
+    #[test]
+    fn no_browser_shortcut_fires_while_the_path_field_is_open() {
+        let mut state = browser();
+        state.focus = Side::Remote;
+        press(&mut state, KeyCode::Char('g'));
+        for _ in 0..state.remote.cwd.len() {
+            press(&mut state, KeyCode::Backspace);
+        }
+
+        for c in "/quarterly.tmp".chars() {
+            assert!(matches!(press(&mut state, KeyCode::Char(c)), FileBrowserOutcome::None), "{c:?} fired a shortcut");
+        }
+        assert_eq!(state.path_input(), Some("/quarterly.tmp"));
+
+        // And Esc closes the prompt rather than leaving the screen.
+        assert!(matches!(press(&mut state, KeyCode::Esc), FileBrowserOutcome::None));
+        assert_eq!(state.path_input(), None);
+    }
+
+    /// The footer is the prompt while it is open: a hint still advertising
+    /// `t: transfer` while `t` is being typed into a path is the footer lying
+    /// about what the keyboard does.
+    #[test]
+    fn the_prompt_takes_the_hints_place_in_the_footer() {
+        let mut state = browser();
+        let mut terminal = Terminal::new(TestBackend::new(100, 24)).expect("test backend");
+
+        press(&mut state, KeyCode::Char('g'));
+        terminal.draw(|frame| state.render(frame, frame.area(), &EN)).expect("render");
+        let rendered: String = terminal.backend().buffer().content().iter().map(|c| c.symbol()).collect();
+        assert!(rendered.contains(EN.file_browser_path_prompt.trim()), "the prompt is on screen");
+        assert!(!rendered.contains("t: transfer"), "and the keys it took over are not advertised");
     }
 
     /// Backspace at the remote root has nothing to do, and must not fire a

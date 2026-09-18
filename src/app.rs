@@ -2831,23 +2831,26 @@ impl App {
             }
         }
 
-        let local_cwd = last_local
-            .map(PathBuf::from)
-            .filter(|p| p.is_dir())
-            .or_else(|| std::env::current_dir().ok())
-            .unwrap_or_else(|| PathBuf::from("/"));
+        // `/` rather than the working directory when there is nothing
+        // remembered (#37). Both panes used to open on `~` — the furthest
+        // point in the tree from an absolute path like `/opt`, and the one
+        // place `Backspace` has the most steps to climb out of. A remembered
+        // directory still wins; only the fallback moved.
+        let local_cwd = last_local.map(PathBuf::from).filter(|p| p.is_dir()).unwrap_or_else(|| PathBuf::from("/"));
 
         // Taken out so the futures below borrow a local and the redraw can have
         // `&mut self`; put back once they are done. The same move
         // `transfer_flow` makes, for the same borrow.
         let mut session = self.remote.take().expect("just connected");
-        let resolved = self.redraw_while(terminal, session.sftp.realpath(last_remote.as_deref().unwrap_or("."))).await;
+        let resolved = self.redraw_while(terminal, session.sftp.realpath(last_remote.as_deref().unwrap_or("/"))).await;
         let remote_cwd = match resolved {
             Ok(path) => path,
             // The remembered directory is gone. Fall back rather than open on
-            // an error — it was a convenience, not a promise.
+            // an error — it was a convenience, not a promise. Still through
+            // `realpath`, because a server that will not answer for `/` is one
+            // whose answer for anything is worth having.
             Err(_) => {
-                let fallback = self.redraw_while(terminal, session.sftp.realpath(".")).await;
+                let fallback = self.redraw_while(terminal, session.sftp.realpath("/")).await;
                 fallback.unwrap_or_else(|_| "/".to_string())
             }
         };
