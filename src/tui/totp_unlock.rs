@@ -66,7 +66,7 @@ impl TotpUnlockState {
         } else if let Some(info) = &self.info {
             lines.push(Line::from(Span::styled(info.clone(), Style::default().fg(theme::warning()))));
         } else {
-            lines.push(Line::from(Span::styled(strings.totp_unlock_hint, Style::default().fg(theme::hint()))));
+            lines.push(Line::from(Span::styled(strings.unlock_hint_single, Style::default().fg(theme::hint()))));
         }
 
         // The last row is the focused one: an error explaining *why* the code

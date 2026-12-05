@@ -2630,7 +2630,7 @@ impl App {
         let mut cancelled = false;
 
         for (server_name, target, script) in runs {
-            run_state.server_started(&server_name);
+            run_state.server_started(&server_name, strings);
             let target = match target {
                 Ok(target) => target,
                 Err(e) => {
@@ -2714,7 +2714,7 @@ impl App {
         if cancelled {
             run_state.mark_cancelled(strings);
         } else {
-            run_state.mark_finished();
+            run_state.mark_finished(strings);
         }
 
         self.with_unlocked(|u| {
@@ -3395,20 +3395,15 @@ fn pane_viewport(terminal: &TerminalGuard, alt_screen: bool, strings: &'static S
 fn draw_pane_running_script(terminal: &mut TerminalGuard, pane: &mut SessionPaneState, strings: &'static Strings) {
     let _ = terminal.terminal.draw(|frame| {
         let area = frame.area();
-        chrome::paint_background(frame, area);
         let footer = session_pane::script_footer(area.width, strings);
-        let body = chrome::render(frame, area, strings.session_pane_title_prefix, footer, strings);
-        pane.render(frame, body, strings);
+        pane.render_screen(frame, area, footer, strings);
     });
 }
 
 fn draw_pane(terminal: &mut TerminalGuard, pane: &mut SessionPaneState, strings: &'static Strings) {
     let _ = terminal.terminal.draw(|frame| {
-        let area = frame.area();
-        chrome::paint_background(frame, area);
         let footer = session_pane::footer(pane.prefix_armed(), pane.alt_screen(), strings);
-        let body = chrome::render(frame, area, strings.session_pane_title_prefix, footer, strings);
-        pane.render(frame, body, strings);
+        pane.render_screen(frame, frame.area(), footer, strings);
     });
 }
 

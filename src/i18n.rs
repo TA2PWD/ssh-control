@@ -66,7 +66,12 @@ pub struct Strings {
     pub unlock_title_unlock: &'static str,
     pub unlock_password_label: &'static str,
     pub unlock_confirm_label: &'static str,
+    /// The two-field screens — a new password and its confirmation — where
+    /// `Tab` has somewhere to go.
     pub unlock_hint: &'static str,
+    /// Every one-field unlock screen, the password and the authenticator code
+    /// alike: no field to switch to, so no `Tab` to advertise.
+    pub unlock_hint_single: &'static str,
     pub err_password_empty: &'static str,
     pub err_password_too_short: &'static str,
     pub err_passwords_dont_match: &'static str,
@@ -126,6 +131,9 @@ pub struct Strings {
     pub field_password: &'static str,
     pub field_key_path: &'static str,
     pub field_key_passphrase: &'static str,
+    /// Beside a password or passphrase that came out of the vault and has not
+    /// been touched since the edit form opened, in place of its length.
+    pub form_secret_stored: &'static str,
     pub form_hint: &'static str,
     pub err_name_empty: &'static str,
     pub err_host_empty: &'static str,
@@ -212,11 +220,16 @@ pub struct Strings {
     pub totp_prompt_title: &'static str,
     pub totp_prompt_hint: &'static str,
     pub totp_unlock_title: &'static str,
-    pub totp_unlock_hint: &'static str,
     pub err_totp_invalid_code: &'static str,
 
     // Security modes and first-run setup
+    /// The header while choosing a mode. Every later step names itself
+    /// instead, after `setup_step_prefix`: `Set up · Password`.
     pub setup_title: &'static str,
+    pub setup_step_prefix: &'static str,
+    /// The enrolment step's name in that header. The other steps reuse the
+    /// labels they already have.
+    pub setup_authenticator_step: &'static str,
     pub setup_intro: &'static str,
     pub setup_choose_hint: &'static str,
     pub setup_no_credential_store: &'static str,
@@ -266,6 +279,9 @@ pub struct Strings {
     pub settings_tab_auto_lock: &'static str,
     pub settings_auto_lock_hint: &'static str,
     pub auto_lock_off: &'static str,
+    /// After every auto-lock choice from 1 to 60, so it is an abbreviation in
+    /// every language: a full word needs a singular for `1`, and Russian
+    /// needs three forms where a singular/plural pair would still be wrong.
     pub auto_lock_minutes_suffix: &'static str,
     pub status_auto_lock_saved: &'static str,
     pub status_auto_locked: &'static str,
@@ -325,6 +341,16 @@ pub struct Strings {
     pub delete_script_confirm_prefix: &'static str,
     pub delete_script_confirm_suffix: &'static str,
     pub script_run_title: &'static str,
+    /// In place of `script_run_title` once the run is over — finished, failed
+    /// or cancelled alike. Which of those it was is on the panel's border.
+    pub script_run_done_title: &'static str,
+    /// How a host's part of the run came out: on its section rule, and as the
+    /// label before a count in the summary (`failed: 2`). A label and a number
+    /// rather than a phrase around one, so no language needs a plural.
+    pub script_run_ok: &'static str,
+    pub script_run_failed: &'static str,
+    pub script_run_unreached: &'static str,
+    pub script_run_cancelled: &'static str,
     pub script_run_targets_suffix: &'static str,
     pub script_run_hint_running: &'static str,
     pub script_run_hint_done: &'static str,
@@ -342,7 +368,12 @@ pub struct Strings {
     pub status_script_deleted: &'static str,
 
     // Session pane
+    /// Followed by the server name, on the pane's own border.
     pub session_pane_title_prefix: &'static str,
+    /// The screen's name in the header. Not the prefix trimmed: that left
+    /// `Session:` there, a label with nothing after it — the server is named
+    /// on the border already.
+    pub session_pane_screen: &'static str,
     pub session_pane_hint: &'static str,
     pub session_pane_hint_alt_screen: &'static str,
     pub session_pane_hint_script: &'static str,
@@ -377,7 +408,8 @@ pub static EN: Strings = Strings {
     unlock_title_unlock: " ssh-control — unlock ",
     unlock_password_label: "Password",
     unlock_confirm_label: "Confirm",
-    unlock_hint: "Enter: confirm  •  Tab: switch field  •  Esc: quit",
+    unlock_hint: "Enter: confirm  Tab: switch field  Esc: quit",
+    unlock_hint_single: "Enter: unlock  Esc: quit",
     err_password_empty: "Password cannot be empty",
     err_password_too_short: "Password must be at least 8 characters",
     err_passwords_dont_match: "Passwords do not match",
@@ -420,6 +452,7 @@ pub static EN: Strings = Strings {
     field_password: "Password",
     field_key_path: "Key path",
     field_key_passphrase: "Key passphrase",
+    form_secret_stored: "stored · type to replace",
     form_hint: "Tab/↑↓: move  Ctrl+S: save  Esc: cancel  F2: help",
     err_name_empty: "Name cannot be empty",
     err_host_empty: "Host cannot be empty",
@@ -467,7 +500,7 @@ pub static EN: Strings = Strings {
     confirm_title: " Confirm ",
     confirm_hint: "(y)es / (n)o",
     delete_confirm_prefix: "Delete '",
-    delete_confirm_suffix: "'? (y/N)",
+    delete_confirm_suffix: "'?",
 
     settings_title: " Settings ",
     settings_tab_language: "Language",
@@ -492,10 +525,11 @@ pub static EN: Strings = Strings {
     totp_prompt_title: " Two-Factor Code ",
     totp_prompt_hint: "Enter: verify  Esc: cancel (locks again)",
     totp_unlock_title: " Authenticator code ",
-    totp_unlock_hint: "Enter: unlock  Esc: quit",
     err_totp_invalid_code: "Invalid code",
 
     setup_title: "Choose a security mode",
+    setup_step_prefix: "Set up · ",
+    setup_authenticator_step: "Authenticator",
     setup_intro: "This decides what is asked of you each time the app starts. It can be changed later in Settings.",
     setup_choose_hint: "Up/Down to move, Enter to choose, Esc to quit",
     setup_no_credential_store: "That mode needs an OS credential store, and none is reachable here.",
@@ -541,7 +575,7 @@ pub static EN: Strings = Strings {
     settings_tab_auto_lock: "Auto-lock",
     settings_auto_lock_hint: "↑/↓: select  Enter: apply  ←/→: switch tab  Esc: back",
     auto_lock_off: "Off",
-    auto_lock_minutes_suffix: " minutes",
+    auto_lock_minutes_suffix: " min",
     status_auto_lock_saved: "Auto-lock timeout saved",
     status_auto_locked: "Locked after inactivity",
 
@@ -597,6 +631,11 @@ pub static EN: Strings = Strings {
     delete_script_confirm_prefix: "Delete script '",
     delete_script_confirm_suffix: "'?",
     script_run_title: " Running script ",
+    script_run_done_title: " Script result ",
+    script_run_ok: "ok",
+    script_run_failed: "failed",
+    script_run_unreached: "not reached",
+    script_run_cancelled: "cancelled",
     script_run_targets_suffix: " servers",
     script_run_hint_running: "Running…  ↑/↓ PgUp/PgDn Home: scroll  End: follow  Esc: cancel",
     script_run_hint_done: "↑/↓ PgUp/PgDn Home/End: scroll  s: save log  Enter/Esc: close  ?: help",
@@ -615,6 +654,7 @@ pub static EN: Strings = Strings {
 
     // Session pane
     session_pane_title_prefix: "Session: ",
+    session_pane_screen: "Session",
     session_pane_hint: "Ctrl+B d: detach  Ctrl+B Ctrl+B: send Ctrl+B  Esc Esc: quick detach  every other key goes to the remote shell",
     session_pane_hint_alt_screen: "Ctrl+B d: detach  Ctrl+B Ctrl+B: send Ctrl+B  every other key goes to the remote shell",
     session_pane_hint_script: "Ctrl+B d: detach  the on-connect script is running — every other key waits for the shell",
@@ -647,7 +687,8 @@ pub static TR: Strings = Strings {
     unlock_title_unlock: " ssh-control — kilidi aç ",
     unlock_password_label: "Şifre",
     unlock_confirm_label: "Tekrar",
-    unlock_hint: "Enter: onayla  •  Tab: alan değiştir  •  Esc: çık",
+    unlock_hint: "Enter: onayla  Tab: alan değiştir  Esc: çık",
+    unlock_hint_single: "Enter: aç  Esc: çık",
     err_password_empty: "Şifre boş olamaz",
     err_password_too_short: "Şifre en az 8 karakter olmalı",
     err_passwords_dont_match: "Şifreler eşleşmiyor",
@@ -690,6 +731,7 @@ pub static TR: Strings = Strings {
     field_password: "Şifre",
     field_key_path: "Key path",
     field_key_passphrase: "Key passphrase",
+    form_secret_stored: "kayıtlı · değiştirmek için yazın",
     form_hint: "Tab/↑↓: gezin  Ctrl+S: kaydet  Esc: iptal  F2: yardım",
     err_name_empty: "İsim boş olamaz",
     err_host_empty: "Host boş olamaz",
@@ -737,7 +779,7 @@ pub static TR: Strings = Strings {
     confirm_title: " Onay ",
     confirm_hint: "(y)es / (n)o",
     delete_confirm_prefix: "Sil '",
-    delete_confirm_suffix: "'? (y/N)",
+    delete_confirm_suffix: "'?",
 
     settings_title: " Ayarlar ",
     settings_tab_language: "Dil",
@@ -762,10 +804,11 @@ pub static TR: Strings = Strings {
     totp_prompt_title: " İki Faktör Kodu ",
     totp_prompt_hint: "Enter: doğrula  Esc: iptal (tekrar kilitlenir)",
     totp_unlock_title: " Authenticator kodu ",
-    totp_unlock_hint: "Enter: aç  Esc: çık",
     err_totp_invalid_code: "Geçersiz kod",
 
     setup_title: "Güvenlik modunu seçin",
+    setup_step_prefix: "Kurulum · ",
+    setup_authenticator_step: "Authenticator",
     setup_intro: "Bu, uygulama her açıldığında sizden ne isteneceğini belirler. Sonradan Ayarlar'dan değiştirilebilir.",
     setup_choose_hint: "Yukarı/Aşağı ile gezin, Enter ile seçin, Esc ile çıkın",
     setup_no_credential_store: "Bu mod işletim sisteminin anahtar deposunu gerektiriyor, burada erişilebilir bir tane yok.",
@@ -811,7 +854,7 @@ pub static TR: Strings = Strings {
     settings_tab_auto_lock: "Otomatik kilit",
     settings_auto_lock_hint: "↑/↓: seç  Enter: uygula  ←/→: sekme değiştir  Esc: geri",
     auto_lock_off: "Kapalı",
-    auto_lock_minutes_suffix: " dakika",
+    auto_lock_minutes_suffix: " dk",
     status_auto_lock_saved: "Otomatik kilit süresi kaydedildi",
     status_auto_locked: "Hareketsizlik nedeniyle kilitlendi",
 
@@ -867,6 +910,11 @@ pub static TR: Strings = Strings {
     delete_script_confirm_prefix: "'",
     delete_script_confirm_suffix: "' script'i silinsin mi?",
     script_run_title: " Script çalışıyor ",
+    script_run_done_title: " Script sonucu ",
+    script_run_ok: "başarılı",
+    script_run_failed: "başarısız",
+    script_run_unreached: "ulaşılamadı",
+    script_run_cancelled: "iptal edildi",
     script_run_targets_suffix: " sunucu",
     script_run_hint_running: "Çalışıyor…  ↑/↓ PgUp/PgDn Home: kaydır  End: takip et  Esc: iptal",
     script_run_hint_done: "↑/↓ PgUp/PgDn Home/End: kaydır  s: günlüğü kaydet  Enter/Esc: kapat  ?: yardım",
@@ -885,6 +933,7 @@ pub static TR: Strings = Strings {
 
     // Session pane
     session_pane_title_prefix: "Oturum: ",
+    session_pane_screen: "Oturum",
     session_pane_hint: "Ctrl+B d: ayrıl  Ctrl+B Ctrl+B: Ctrl+B gönder  Esc Esc: hızlı ayrıl  diğer her tuş uzak kabuğa gider",
     session_pane_hint_alt_screen: "Ctrl+B d: ayrıl  Ctrl+B Ctrl+B: Ctrl+B gönder  diğer her tuş uzak kabuğa gider",
     session_pane_hint_script: "Ctrl+B d: ayrıl  bağlantı betiği çalışıyor — diğer her tuş kabuğu bekler",
@@ -917,7 +966,8 @@ pub static ES: Strings = Strings {
     unlock_title_unlock: " ssh-control — desbloquear ",
     unlock_password_label: "Contraseña",
     unlock_confirm_label: "Confirmar",
-    unlock_hint: "Enter: confirmar  •  Tab: cambiar campo  •  Esc: salir",
+    unlock_hint: "Enter: confirmar  Tab: cambiar campo  Esc: salir",
+    unlock_hint_single: "Enter: desbloquear  Esc: salir",
     err_password_empty: "La contraseña no puede estar vacía",
     err_password_too_short: "La contraseña debe tener al menos 8 caracteres",
     err_passwords_dont_match: "Las contraseñas no coinciden",
@@ -960,6 +1010,7 @@ pub static ES: Strings = Strings {
     field_password: "Contraseña",
     field_key_path: "Ruta de clave",
     field_key_passphrase: "Frase de clave",
+    form_secret_stored: "guardada · escribe para reemplazarla",
     form_hint: "Tab/↑↓: mover  Ctrl+S: guardar  Esc: cancelar  F2: ayuda",
     err_name_empty: "El nombre no puede estar vacío",
     err_host_empty: "El host no puede estar vacío",
@@ -1007,7 +1058,7 @@ pub static ES: Strings = Strings {
     confirm_title: " Confirmar ",
     confirm_hint: "(y)es / (n)o",
     delete_confirm_prefix: "Eliminar '",
-    delete_confirm_suffix: "'? (y/N)",
+    delete_confirm_suffix: "'?",
 
     settings_title: " Ajustes ",
     settings_tab_language: "Idioma",
@@ -1032,10 +1083,11 @@ pub static ES: Strings = Strings {
     totp_prompt_title: " Código de Dos Factores ",
     totp_prompt_hint: "Enter: verificar  Esc: cancelar (bloquea de nuevo)",
     totp_unlock_title: " Código del autenticador ",
-    totp_unlock_hint: "Enter: desbloquear  Esc: salir",
     err_totp_invalid_code: "Código inválido",
 
     setup_title: "Elige un modo de seguridad",
+    setup_step_prefix: "Configuración · ",
+    setup_authenticator_step: "Autenticador",
     setup_intro: "Esto decide qué se te pide cada vez que arranca la aplicación. Se puede cambiar después en Ajustes.",
     setup_choose_hint: "Arriba/Abajo para moverte, Enter para elegir, Esc para salir",
     setup_no_credential_store: "Ese modo necesita un almacén de credenciales del sistema, y aquí no hay ninguno accesible.",
@@ -1081,7 +1133,7 @@ pub static ES: Strings = Strings {
     settings_tab_auto_lock: "Bloqueo automático",
     settings_auto_lock_hint: "↑/↓: seleccionar  Enter: aplicar  ←/→: cambiar pestaña  Esc: volver",
     auto_lock_off: "Desactivado",
-    auto_lock_minutes_suffix: " minutos",
+    auto_lock_minutes_suffix: " min",
     status_auto_lock_saved: "Tiempo de bloqueo automático guardado",
     status_auto_locked: "Bloqueado por inactividad",
 
@@ -1137,6 +1189,11 @@ pub static ES: Strings = Strings {
     delete_script_confirm_prefix: "¿Eliminar el script '",
     delete_script_confirm_suffix: "'?",
     script_run_title: " Ejecutando script ",
+    script_run_done_title: " Resultado del script ",
+    script_run_ok: "correcto",
+    script_run_failed: "con error",
+    script_run_unreached: "sin conexión",
+    script_run_cancelled: "cancelado",
     script_run_targets_suffix: " servidores",
     script_run_hint_running: "Ejecutando…  ↑/↓ RePág/AvPág Inicio: desplazar  Fin: seguir  Esc: cancelar",
     script_run_hint_done: "↑/↓ RePág/AvPág Inicio/Fin: desplazar  s: guardar registro  Enter/Esc: cerrar  ?: ayuda",
@@ -1155,6 +1212,7 @@ pub static ES: Strings = Strings {
 
     // Session pane
     session_pane_title_prefix: "Sesión: ",
+    session_pane_screen: "Sesión",
     session_pane_hint: "Ctrl+B d: separar  Ctrl+B Ctrl+B: enviar Ctrl+B  Esc Esc: separar rápido  las demás teclas van al shell remoto",
     session_pane_hint_alt_screen: "Ctrl+B d: separar  Ctrl+B Ctrl+B: enviar Ctrl+B  las demás teclas van al shell remoto",
     session_pane_hint_script: "Ctrl+B d: separar  el script de conexión está en marcha — las demás teclas esperan al shell",
@@ -1187,7 +1245,8 @@ pub static RU: Strings = Strings {
     unlock_title_unlock: " ssh-control — разблокировать ",
     unlock_password_label: "Пароль",
     unlock_confirm_label: "Повтор",
-    unlock_hint: "Enter: подтвердить  •  Tab: сменить поле  •  Esc: выход",
+    unlock_hint: "Enter: подтвердить  Tab: сменить поле  Esc: выход",
+    unlock_hint_single: "Enter: разблокировать  Esc: выход",
     err_password_empty: "Пароль не может быть пустым",
     err_password_too_short: "Пароль должен быть не менее 8 символов",
     err_passwords_dont_match: "Пароли не совпадают",
@@ -1230,6 +1289,7 @@ pub static RU: Strings = Strings {
     field_password: "Пароль",
     field_key_path: "Путь к ключу",
     field_key_passphrase: "Пароль ключа",
+    form_secret_stored: "сохранён · введите, чтобы заменить",
     form_hint: "Tab/↑↓: переход  Ctrl+S: сохранить  Esc: отмена  F2: справка",
     err_name_empty: "Имя не может быть пустым",
     err_host_empty: "Хост не может быть пустым",
@@ -1277,7 +1337,7 @@ pub static RU: Strings = Strings {
     confirm_title: " Подтверждение ",
     confirm_hint: "(y)es / (n)o",
     delete_confirm_prefix: "Удалить '",
-    delete_confirm_suffix: "'? (y/N)",
+    delete_confirm_suffix: "'?",
 
     settings_title: " Настройки ",
     settings_tab_language: "Язык",
@@ -1302,10 +1362,11 @@ pub static RU: Strings = Strings {
     totp_prompt_title: " Код Двухфакторной ",
     totp_prompt_hint: "Enter: проверить  Esc: отмена (снова блокирует)",
     totp_unlock_title: " Код аутентификатора ",
-    totp_unlock_hint: "Enter: разблокировать  Esc: выход",
     err_totp_invalid_code: "Неверный код",
 
     setup_title: "Выберите режим безопасности",
+    setup_step_prefix: "Настройка · ",
+    setup_authenticator_step: "Аутентификатор",
     setup_intro: "Он определяет, что у вас будут спрашивать при каждом запуске. Позже это можно изменить в настройках.",
     setup_choose_hint: "Вверх/Вниз — перемещение, Enter — выбрать, Esc — выйти",
     setup_no_credential_store: "Для этого режима нужно системное хранилище учётных данных, а здесь оно недоступно.",
@@ -1407,6 +1468,11 @@ pub static RU: Strings = Strings {
     delete_script_confirm_prefix: "Удалить скрипт '",
     delete_script_confirm_suffix: "'?",
     script_run_title: " Выполнение скрипта ",
+    script_run_done_title: " Результат скрипта ",
+    script_run_ok: "успешно",
+    script_run_failed: "ошибка",
+    script_run_unreached: "нет связи",
+    script_run_cancelled: "отменено",
     script_run_targets_suffix: " серверов",
     script_run_hint_running: "Выполняется…  ↑/↓ PgUp/PgDn Home: прокрутка  End: следить  Esc: отмена",
     script_run_hint_done: "↑/↓ PgUp/PgDn Home/End: прокрутка  s: сохранить журнал  Enter/Esc: закрыть  ?: справка",
@@ -1425,6 +1491,7 @@ pub static RU: Strings = Strings {
 
     // Session pane
     session_pane_title_prefix: "Сеанс: ",
+    session_pane_screen: "Сеанс",
     session_pane_hint: "Ctrl+B d: отсоединиться  Ctrl+B Ctrl+B: отправить Ctrl+B  Esc Esc: быстрое отсоединение  все остальные клавиши идут в удалённую оболочку",
     session_pane_hint_alt_screen: "Ctrl+B d: отсоединиться  Ctrl+B Ctrl+B: отправить Ctrl+B  все остальные клавиши идут в удалённую оболочку",
     session_pane_hint_script: "Ctrl+B d: отсоединиться  выполняется скрипт подключения — остальные клавиши ждут оболочку",
