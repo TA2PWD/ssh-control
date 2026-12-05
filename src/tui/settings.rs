@@ -630,6 +630,20 @@ mod tests {
         assert_eq!(theme, Theme::Light);
     }
 
+    /// `1` is one of the choices, so a suffix with a plural in it is wrong on
+    /// the first row — `1 minutes`.
+    #[test]
+    fn the_one_minute_auto_lock_is_not_plural() {
+        let mut s = state();
+        for _ in 0..TABS.iter().position(|t| *t == Tab::AutoLock).expect("an auto-lock tab") {
+            press(&mut s, KeyCode::Right);
+        }
+        let screen = render(&mut s);
+        assert!(screen.contains("1 min"), "the one-minute choice is listed");
+        assert!(!screen.contains("1 minutes"));
+        assert!(!crate::i18n::ES.auto_lock_minutes_suffix.contains("minutos"), "1 minutos");
+    }
+
     /// A translated tab list is a different length in every language, and the
     /// sidebar is measured from it — so the floor has to hold for all four,
     /// and the third-of-the-frame cap has to stop it eating the content pane

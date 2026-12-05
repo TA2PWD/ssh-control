@@ -273,6 +273,9 @@ pub struct Strings {
     pub settings_tab_auto_lock: &'static str,
     pub settings_auto_lock_hint: &'static str,
     pub auto_lock_off: &'static str,
+    /// After every auto-lock choice from 1 to 60, so it is an abbreviation in
+    /// every language: a full word needs a singular for `1`, and Russian
+    /// needs three forms where a singular/plural pair would still be wrong.
     pub auto_lock_minutes_suffix: &'static str,
     pub status_auto_lock_saved: &'static str,
     pub status_auto_locked: &'static str,
@@ -549,7 +552,7 @@ pub static EN: Strings = Strings {
     settings_tab_auto_lock: "Auto-lock",
     settings_auto_lock_hint: "↑/↓: select  Enter: apply  ←/→: switch tab  Esc: back",
     auto_lock_off: "Off",
-    auto_lock_minutes_suffix: " minutes",
+    auto_lock_minutes_suffix: " min",
     status_auto_lock_saved: "Auto-lock timeout saved",
     status_auto_locked: "Locked after inactivity",
 
@@ -820,7 +823,7 @@ pub static TR: Strings = Strings {
     settings_tab_auto_lock: "Otomatik kilit",
     settings_auto_lock_hint: "↑/↓: seç  Enter: uygula  ←/→: sekme değiştir  Esc: geri",
     auto_lock_off: "Kapalı",
-    auto_lock_minutes_suffix: " dakika",
+    auto_lock_minutes_suffix: " dk",
     status_auto_lock_saved: "Otomatik kilit süresi kaydedildi",
     status_auto_locked: "Hareketsizlik nedeniyle kilitlendi",
 
@@ -1091,7 +1094,7 @@ pub static ES: Strings = Strings {
     settings_tab_auto_lock: "Bloqueo automático",
     settings_auto_lock_hint: "↑/↓: seleccionar  Enter: aplicar  ←/→: cambiar pestaña  Esc: volver",
     auto_lock_off: "Desactivado",
-    auto_lock_minutes_suffix: " minutos",
+    auto_lock_minutes_suffix: " min",
     status_auto_lock_saved: "Tiempo de bloqueo automático guardado",
     status_auto_locked: "Bloqueado por inactividad",
 
