@@ -663,6 +663,7 @@ mod tests {
                 strings.session_pane_hint,
                 strings.session_pane_prefix_hint,
                 strings.unlock_hint,
+                strings.unlock_hint_single,
                 strings.esc_cancel_hint,
             ] {
                 assert_eq!(hint_line(hint).to_string(), hint, "the split lost something");

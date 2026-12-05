@@ -206,7 +206,7 @@ mod tests {
     #[test]
     fn the_locked_screens_introduce_the_program() {
         let rendered = draw(|frame, area| {
-            locked_body(frame, area, EN.unlock_title_unlock, Some(EN.unlock_hint), &EN);
+            locked_body(frame, area, EN.unlock_title_unlock, Some(EN.unlock_hint_single), &EN);
         }, 100, 30);
         assert!(rendered.contains(env!("CARGO_PKG_VERSION")));
         // A single path segment, not the whole URL: the buffer is row-major

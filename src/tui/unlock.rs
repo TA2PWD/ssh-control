@@ -194,10 +194,11 @@ impl UnlockState {
         } else if let Some(info) = &self.info {
             lines.push(Line::from(Span::styled(info.clone(), Style::default().fg(theme::warning()))));
         } else {
-            lines.push(Line::from(Span::styled(
-                strings.unlock_hint,
-                Style::default().fg(theme::hint()),
-            )));
+            // Only the two-field modes have a field for `Tab` to move to; on
+            // the everyday unlock screen it is a dead key and must not be
+            // offered.
+            let hint = if self.mode.is_new_password() { strings.unlock_hint } else { strings.unlock_hint_single };
+            lines.push(Line::from(Span::styled(hint, Style::default().fg(theme::hint()))));
         }
 
         // The focused *field*, not the last line: a password box that scrolls
@@ -209,5 +210,43 @@ impl UnlockState {
         };
         let body = chrome::locked_body(frame, area, title, None, strings);
         widgets::render_panel(frame, body, width, title, lines, focus_row, strings.terminal_too_small);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::i18n::EN;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    fn render(mode: UnlockMode) -> String {
+        let state = UnlockState::new(mode);
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).expect("test backend");
+        terminal.draw(|frame| state.render(frame, frame.area(), &EN)).expect("render");
+        terminal.backend().buffer().content().iter().map(|c| c.symbol()).collect()
+    }
+
+    /// The everyday unlock screen has one field, so `Tab` does nothing there
+    /// and the hint must not offer it. The two-field screens still do.
+    #[test]
+    fn tab_is_offered_only_where_there_is_a_second_field() {
+        assert!(!render(UnlockMode::Unlock).contains("Tab"), "one field, nothing to switch to");
+        assert!(render(UnlockMode::Unlock).contains(EN.unlock_hint_single));
+        for mode in [UnlockMode::FirstRun, UnlockMode::MigrateTotpOnly] {
+            assert!(render(mode).contains("Tab"), "a password and its confirmation");
+        }
+    }
+
+    /// Bindings are separated by two spaces everywhere else; that is what
+    /// `widgets::hint_line` and `help::bindings` split on. A bullet made these
+    /// the only hints that read differently.
+    #[test]
+    fn the_unlock_hints_use_the_shared_separator() {
+        for strings in [&crate::i18n::EN, &crate::i18n::TR, &crate::i18n::ES, &crate::i18n::RU] {
+            for hint in [strings.unlock_hint, strings.unlock_hint_single] {
+                assert!(!hint.contains('•'), "{hint:?}");
+            }
+        }
     }
 }

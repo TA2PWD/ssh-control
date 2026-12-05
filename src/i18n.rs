@@ -66,7 +66,12 @@ pub struct Strings {
     pub unlock_title_unlock: &'static str,
     pub unlock_password_label: &'static str,
     pub unlock_confirm_label: &'static str,
+    /// The two-field screens — a new password and its confirmation — where
+    /// `Tab` has somewhere to go.
     pub unlock_hint: &'static str,
+    /// Every one-field unlock screen, the password and the authenticator code
+    /// alike: no field to switch to, so no `Tab` to advertise.
+    pub unlock_hint_single: &'static str,
     pub err_password_empty: &'static str,
     pub err_password_too_short: &'static str,
     pub err_passwords_dont_match: &'static str,
@@ -215,7 +220,6 @@ pub struct Strings {
     pub totp_prompt_title: &'static str,
     pub totp_prompt_hint: &'static str,
     pub totp_unlock_title: &'static str,
-    pub totp_unlock_hint: &'static str,
     pub err_totp_invalid_code: &'static str,
 
     // Security modes and first-run setup
@@ -380,7 +384,8 @@ pub static EN: Strings = Strings {
     unlock_title_unlock: " ssh-control — unlock ",
     unlock_password_label: "Password",
     unlock_confirm_label: "Confirm",
-    unlock_hint: "Enter: confirm  •  Tab: switch field  •  Esc: quit",
+    unlock_hint: "Enter: confirm  Tab: switch field  Esc: quit",
+    unlock_hint_single: "Enter: unlock  Esc: quit",
     err_password_empty: "Password cannot be empty",
     err_password_too_short: "Password must be at least 8 characters",
     err_passwords_dont_match: "Passwords do not match",
@@ -496,7 +501,6 @@ pub static EN: Strings = Strings {
     totp_prompt_title: " Two-Factor Code ",
     totp_prompt_hint: "Enter: verify  Esc: cancel (locks again)",
     totp_unlock_title: " Authenticator code ",
-    totp_unlock_hint: "Enter: unlock  Esc: quit",
     err_totp_invalid_code: "Invalid code",
 
     setup_title: "Choose a security mode",
@@ -651,7 +655,8 @@ pub static TR: Strings = Strings {
     unlock_title_unlock: " ssh-control — kilidi aç ",
     unlock_password_label: "Şifre",
     unlock_confirm_label: "Tekrar",
-    unlock_hint: "Enter: onayla  •  Tab: alan değiştir  •  Esc: çık",
+    unlock_hint: "Enter: onayla  Tab: alan değiştir  Esc: çık",
+    unlock_hint_single: "Enter: aç  Esc: çık",
     err_password_empty: "Şifre boş olamaz",
     err_password_too_short: "Şifre en az 8 karakter olmalı",
     err_passwords_dont_match: "Şifreler eşleşmiyor",
@@ -767,7 +772,6 @@ pub static TR: Strings = Strings {
     totp_prompt_title: " İki Faktör Kodu ",
     totp_prompt_hint: "Enter: doğrula  Esc: iptal (tekrar kilitlenir)",
     totp_unlock_title: " Authenticator kodu ",
-    totp_unlock_hint: "Enter: aç  Esc: çık",
     err_totp_invalid_code: "Geçersiz kod",
 
     setup_title: "Güvenlik modunu seçin",
@@ -922,7 +926,8 @@ pub static ES: Strings = Strings {
     unlock_title_unlock: " ssh-control — desbloquear ",
     unlock_password_label: "Contraseña",
     unlock_confirm_label: "Confirmar",
-    unlock_hint: "Enter: confirmar  •  Tab: cambiar campo  •  Esc: salir",
+    unlock_hint: "Enter: confirmar  Tab: cambiar campo  Esc: salir",
+    unlock_hint_single: "Enter: desbloquear  Esc: salir",
     err_password_empty: "La contraseña no puede estar vacía",
     err_password_too_short: "La contraseña debe tener al menos 8 caracteres",
     err_passwords_dont_match: "Las contraseñas no coinciden",
@@ -1038,7 +1043,6 @@ pub static ES: Strings = Strings {
     totp_prompt_title: " Código de Dos Factores ",
     totp_prompt_hint: "Enter: verificar  Esc: cancelar (bloquea de nuevo)",
     totp_unlock_title: " Código del autenticador ",
-    totp_unlock_hint: "Enter: desbloquear  Esc: salir",
     err_totp_invalid_code: "Código inválido",
 
     setup_title: "Elige un modo de seguridad",
@@ -1193,7 +1197,8 @@ pub static RU: Strings = Strings {
     unlock_title_unlock: " ssh-control — разблокировать ",
     unlock_password_label: "Пароль",
     unlock_confirm_label: "Повтор",
-    unlock_hint: "Enter: подтвердить  •  Tab: сменить поле  •  Esc: выход",
+    unlock_hint: "Enter: подтвердить  Tab: сменить поле  Esc: выход",
+    unlock_hint_single: "Enter: разблокировать  Esc: выход",
     err_password_empty: "Пароль не может быть пустым",
     err_password_too_short: "Пароль должен быть не менее 8 символов",
     err_passwords_dont_match: "Пароли не совпадают",
@@ -1309,7 +1314,6 @@ pub static RU: Strings = Strings {
     totp_prompt_title: " Код Двухфакторной ",
     totp_prompt_hint: "Enter: проверить  Esc: отмена (снова блокирует)",
     totp_unlock_title: " Код аутентификатора ",
-    totp_unlock_hint: "Enter: разблокировать  Esc: выход",
     err_totp_invalid_code: "Неверный код",
 
     setup_title: "Выберите режим безопасности",
