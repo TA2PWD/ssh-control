@@ -4,7 +4,7 @@ use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use uuid::Uuid;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use super::widgets::{hint_line, mask, render_form};
 use crate::config::{AuthMethod, Secret, ServerEntry};
@@ -63,9 +63,22 @@ pub struct ServerFormState {
     password: Zeroizing<String>,
     key_path: String,
     key_passphrase: Zeroizing<String>,
+    /// The field still holds the credential the edit form loaded from the
+    /// vault, untouched. While it does, the form draws `STORED_SECRET` rather
+    /// than one `*` per character — the length is the one fact about a
+    /// password that narrows a guess the most, and the edit form is the
+    /// screen someone opens mid-screen-share to check a hostname. The first
+    /// keystroke in the field replaces the value wholesale and clears this.
+    password_stored: bool,
+    passphrase_stored: bool,
     focus: Field,
     pub error: Option<String>,
 }
+
+/// What a stored, untouched secret is drawn as: the same width whatever is
+/// behind it. Bullets rather than the typing mask's `*`, so a stored value
+/// and a freshly typed eight-character one do not look alike.
+const STORED_SECRET: &str = "••••••••";
 
 pub struct ServerFormData {
     pub name: String,
@@ -149,6 +162,8 @@ impl ServerFormState {
             password: Zeroizing::new(String::new()),
             key_path: String::new(),
             key_passphrase: Zeroizing::new(String::new()),
+            password_stored: false,
+            passphrase_stored: false,
             focus: Field::Name,
             error: None,
         }
@@ -187,6 +202,10 @@ impl ServerFormState {
             jump_host: entry.jump_host.and_then(|id| jump_choices.iter().position(|(c, _)| *c == id)),
             jump_choices,
             auth_kind,
+            // An empty stored passphrase is "no passphrase", and there is no
+            // length to hide in nothing.
+            password_stored: !password.is_empty(),
+            passphrase_stored: !key_passphrase.is_empty(),
             password,
             key_path,
             key_passphrase,
@@ -241,12 +260,19 @@ impl ServerFormState {
                 }
                 self.move_focus(1);
             }
+            // On a stored secret `Backspace` clears the whole value rather than
+            // its last character: editing a password the user cannot see,
+            // one character at a time from the end, is not an edit anyone
+            // means to make.
             KeyCode::Backspace => {
-                if let Some(buf) = self.active_buffer_mut() {
+                if !self.discard_stored_secret()
+                    && let Some(buf) = self.active_buffer_mut()
+                {
                     buf.pop();
                 }
             }
             KeyCode::Char(c) if !matches!(self.focus, Field::AuthType | Field::JumpHost) => {
+                self.discard_stored_secret();
                 if let Some(buf) = self.active_buffer_mut() {
                     buf.push(c);
                 }
@@ -293,6 +319,25 @@ impl ServerFormState {
         let at = self.jump_host.unwrap_or(len);
         let next = if forward { (at + 1) % (len + 1) } else { (at + len) % (len + 1) };
         self.jump_host = (next < len).then_some(next);
+    }
+
+    /// Wipes the focused field if it still holds the stored credential, and
+    /// says whether it did. Zeroized here rather than left to the drop: the
+    /// user has just said this value is going away, and `clear` would leave
+    /// its bytes in the buffer's spare capacity for as long as the form is
+    /// open.
+    fn discard_stored_secret(&mut self) -> bool {
+        let (buf, stored) = match self.focus {
+            Field::Password => (&mut self.password, &mut self.password_stored),
+            Field::KeyPassphrase => (&mut self.key_passphrase, &mut self.passphrase_stored),
+            _ => return false,
+        };
+        if !*stored {
+            return false;
+        }
+        buf.zeroize();
+        *stored = false;
+        true
     }
 
     fn active_buffer_mut(&mut self) -> Option<&mut String> {
@@ -413,17 +458,30 @@ impl ServerFormState {
             lines.push(field_line(strings.field_jump_host, via, Field::JumpHost, self));
         }
 
+        // A stored secret is drawn the same width whatever its length, with a
+        // note saying what it is; one being typed is masked per character,
+        // which is the feedback typing needs.
+        let secret_line = |label: &str, value: &str, stored: bool, field: Field| {
+            if !stored {
+                return field_line(label, mask(value), field, self);
+            }
+            let mut line = field_line(label, STORED_SECRET.to_string(), field, self);
+            let note = Span::styled(format!("  {}", strings.form_secret_stored), Style::default().fg(theme::hint()));
+            line.spans.push(note);
+            line
+        };
+
         match self.auth_kind {
             AuthKind::Password => {
-                lines.push(field_line(strings.field_password, mask(&self.password), Field::Password, self));
+                lines.push(secret_line(strings.field_password, &self.password, self.password_stored, Field::Password));
             }
             AuthKind::SshKey => {
                 lines.push(field_line(strings.field_key_path, self.key_path.clone(), Field::KeyPath, self));
-                lines.push(field_line(
+                lines.push(secret_line(
                     strings.field_key_passphrase,
-                    mask(&self.key_passphrase),
+                    &self.key_passphrase,
+                    self.passphrase_stored,
                     Field::KeyPassphrase,
-                    self,
                 ));
             }
             AuthKind::Agent => {}
@@ -681,6 +739,98 @@ mod tests {
     #[test]
     fn duplicate_tags_collapse_and_keep_the_first_spelling() {
         assert_eq!(parse_tags("Prod, prod, PROD"), vec!["Prod"]);
+    }
+
+    fn with_password(password: &str) -> ServerEntry {
+        ServerEntry::new("box".into(), "h".into(), 22, "root".into(), AuthMethod::password(password))
+    }
+
+    fn with_passphrase(passphrase: &str) -> ServerEntry {
+        let auth = AuthMethod::SshKey {
+            key_path: "~/.ssh/id_ed25519".into(),
+            passphrase: Some(Secret::from(passphrase.to_string())),
+        };
+        ServerEntry::new("box".into(), "h".into(), 22, "root".into(), auth)
+    }
+
+    fn type_text(state: &mut ServerFormState, text: &str) {
+        for c in text.chars() {
+            state.handle_key(KeyEvent::from(KeyCode::Char(c)), &EN);
+        }
+    }
+
+    /// The edit form is the screen someone opens while sharing a screen, and
+    /// one `*` per character told the room how long the stored password was.
+    /// Two stored credentials of different lengths have to be indistinguishable
+    /// — focused or not, since focus is where the cursor would hint at a width.
+    #[test]
+    fn a_stored_secret_does_not_show_its_length() {
+        let pairs = [
+            (with_password("a"), with_password("correct horse battery staple")),
+            (with_passphrase("a"), with_passphrase("hunter2hunter2")),
+        ];
+        for (short, long) in pairs {
+            let mut short = ServerFormState::new_edit(&short, &[]);
+            let mut long = ServerFormState::new_edit(&long, &[]);
+            assert_eq!(render(&short, 80, 24), render(&long, 80, 24));
+
+            let field = *short.fields().last().expect("a credential field");
+            tab_to(&mut short, field);
+            tab_to(&mut long, field);
+            let screen = render(&short, 80, 24);
+            assert_eq!(screen, render(&long, 80, 24), "{field:?} gives the length away when focused");
+            assert!(screen.contains(EN.form_secret_stored), "the stored value has to say what it is");
+        }
+    }
+
+    /// Typing is the one time per-character masking is useful, so the first
+    /// keystroke replaces the stored value and the mask follows what is typed.
+    #[test]
+    fn typing_into_a_stored_secret_replaces_it() {
+        let mut state = ServerFormState::new_edit(&with_password("hunter2"), &[]);
+        tab_to(&mut state, Field::Password);
+        type_text(&mut state, "new");
+        assert_eq!(state.password.as_str(), "new", "the stored value is replaced, not appended to");
+
+        let screen = render(&state, 80, 24);
+        assert!(screen.contains("***_"), "a typed value is masked per character");
+        assert!(!screen.contains(EN.form_secret_stored));
+    }
+
+    /// `Backspace` on a value nobody can see clears it, rather than taking one
+    /// character off the end of a password the user is not looking at.
+    #[test]
+    fn backspace_on_a_stored_secret_clears_all_of_it() {
+        let mut state = ServerFormState::new_edit(&with_passphrase("hunter2"), &[]);
+        tab_to(&mut state, Field::KeyPassphrase);
+        state.handle_key(KeyEvent::from(KeyCode::Backspace), &EN);
+        assert_eq!(state.key_passphrase.as_str(), "");
+
+        // Cleared is a real answer for a passphrase: the key has none now.
+        match state.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL), &EN) {
+            FormOutcome::Submit(data) => assert!(matches!(data.auth, AuthMethod::SshKey { passphrase: None, .. })),
+            _ => panic!("an empty passphrase is valid"),
+        }
+    }
+
+    /// Hiding the value must not change what saving does: an untouched field
+    /// keeps the stored credential, including across a trip through another
+    /// auth kind and back.
+    #[test]
+    fn an_untouched_stored_secret_is_saved_as_it_was() {
+        let mut state = ServerFormState::new_edit(&with_password("hunter2"), &[]);
+        tab_to(&mut state, Field::AuthType);
+        state.handle_key(KeyEvent::from(KeyCode::Right), &EN);
+        state.handle_key(KeyEvent::from(KeyCode::Left), &EN);
+        assert!(render(&state, 80, 24).contains(EN.form_secret_stored), "still the stored value");
+
+        match state.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL), &EN) {
+            FormOutcome::Submit(data) => match data.auth {
+                AuthMethod::Password { password } => assert_eq!(password.as_str(), "hunter2"),
+                _ => panic!("the auth kind came back to password"),
+            },
+            _ => panic!("the form is complete"),
+        }
     }
 
     #[test]
