@@ -24,10 +24,15 @@ impl ConfirmState {
         Self { message }
     }
 
+    /// `y` is the only way to say yes. Every dialog this drives deletes
+    /// something with no undo, and `Enter` is the key people press to get
+    /// past a prompt they have not read — or to back out of one, since a
+    /// capital `N` in `(y/N)` means "Enter is no" everywhere else in a
+    /// terminal. So `Enter` answers no, the safe reading of both habits.
     pub fn handle_key(&self, key: KeyEvent) -> ConfirmOutcome {
         match key.code {
-            KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => ConfirmOutcome::Yes,
-            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => ConfirmOutcome::No,
+            KeyCode::Char('y') | KeyCode::Char('Y') => ConfirmOutcome::Yes,
+            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc | KeyCode::Enter => ConfirmOutcome::No,
             _ => ConfirmOutcome::None,
         }
     }
@@ -66,8 +71,37 @@ impl ConfirmState {
 mod tests {
     use super::*;
     use crate::i18n::EN;
+    use crossterm::event::KeyModifiers;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
+
+    fn press(code: KeyCode) -> ConfirmOutcome {
+        ConfirmState::new("Delete 'web-prod-2'?".to_string()).handle_key(KeyEvent::new(code, KeyModifiers::NONE))
+    }
+
+    /// The dialog deletes a server with every script and forward inside it,
+    /// and there is no undo. Pressing `Enter` to get past it — or to back
+    /// out of it — must never be the thing that does that.
+    #[test]
+    fn enter_never_confirms_a_delete() {
+        assert!(matches!(press(KeyCode::Enter), ConfirmOutcome::No), "Enter has to back out");
+        assert!(matches!(press(KeyCode::Char('y')), ConfirmOutcome::Yes));
+        assert!(matches!(press(KeyCode::Char('Y')), ConfirmOutcome::Yes));
+        assert!(matches!(press(KeyCode::Char('n')), ConfirmOutcome::No));
+        assert!(matches!(press(KeyCode::Esc), ConfirmOutcome::No));
+    }
+
+    /// The answer is stated once, by `confirm_hint` under the message. A
+    /// `(y/N)` in the message as well is a second statement of it — and the
+    /// one that was wrong for as long as `Enter` meant yes.
+    #[test]
+    fn the_delete_prompt_states_the_answer_keys_once() {
+        for strings in [&crate::i18n::EN, &crate::i18n::TR, &crate::i18n::ES, &crate::i18n::RU] {
+            for suffix in [strings.delete_confirm_suffix, strings.delete_script_confirm_suffix, strings.delete_forward_confirm_suffix] {
+                assert!(!suffix.contains("y/N"), "{suffix:?} repeats the hint");
+            }
+        }
+    }
 
     fn draw(message: &str, width: u16, height: u16) -> String {
         let state = ConfirmState::new(message.to_string());

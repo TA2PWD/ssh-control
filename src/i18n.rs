@@ -467,7 +467,7 @@ pub static EN: Strings = Strings {
     confirm_title: " Confirm ",
     confirm_hint: "(y)es / (n)o",
     delete_confirm_prefix: "Delete '",
-    delete_confirm_suffix: "'? (y/N)",
+    delete_confirm_suffix: "'?",
 
     settings_title: " Settings ",
     settings_tab_language: "Language",
@@ -737,7 +737,7 @@ pub static TR: Strings = Strings {
     confirm_title: " Onay ",
     confirm_hint: "(y)es / (n)o",
     delete_confirm_prefix: "Sil '",
-    delete_confirm_suffix: "'? (y/N)",
+    delete_confirm_suffix: "'?",
 
     settings_title: " Ayarlar ",
     settings_tab_language: "Dil",
@@ -1007,7 +1007,7 @@ pub static ES: Strings = Strings {
     confirm_title: " Confirmar ",
     confirm_hint: "(y)es / (n)o",
     delete_confirm_prefix: "Eliminar '",
-    delete_confirm_suffix: "'? (y/N)",
+    delete_confirm_suffix: "'?",
 
     settings_title: " Ajustes ",
     settings_tab_language: "Idioma",
@@ -1277,7 +1277,7 @@ pub static RU: Strings = Strings {
     confirm_title: " Подтверждение ",
     confirm_hint: "(y)es / (n)o",
     delete_confirm_prefix: "Удалить '",
-    delete_confirm_suffix: "'? (y/N)",
+    delete_confirm_suffix: "'?",
 
     settings_title: " Настройки ",
     settings_tab_language: "Язык",
