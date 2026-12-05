@@ -352,7 +352,12 @@ pub struct Strings {
     pub status_script_deleted: &'static str,
 
     // Session pane
+    /// Followed by the server name, on the pane's own border.
     pub session_pane_title_prefix: &'static str,
+    /// The screen's name in the header. Not the prefix trimmed: that left
+    /// `Session:` there, a label with nothing after it — the server is named
+    /// on the border already.
+    pub session_pane_screen: &'static str,
     pub session_pane_hint: &'static str,
     pub session_pane_hint_alt_screen: &'static str,
     pub session_pane_hint_script: &'static str,
@@ -626,6 +631,7 @@ pub static EN: Strings = Strings {
 
     // Session pane
     session_pane_title_prefix: "Session: ",
+    session_pane_screen: "Session",
     session_pane_hint: "Ctrl+B d: detach  Ctrl+B Ctrl+B: send Ctrl+B  Esc Esc: quick detach  every other key goes to the remote shell",
     session_pane_hint_alt_screen: "Ctrl+B d: detach  Ctrl+B Ctrl+B: send Ctrl+B  every other key goes to the remote shell",
     session_pane_hint_script: "Ctrl+B d: detach  the on-connect script is running — every other key waits for the shell",
@@ -897,6 +903,7 @@ pub static TR: Strings = Strings {
 
     // Session pane
     session_pane_title_prefix: "Oturum: ",
+    session_pane_screen: "Oturum",
     session_pane_hint: "Ctrl+B d: ayrıl  Ctrl+B Ctrl+B: Ctrl+B gönder  Esc Esc: hızlı ayrıl  diğer her tuş uzak kabuğa gider",
     session_pane_hint_alt_screen: "Ctrl+B d: ayrıl  Ctrl+B Ctrl+B: Ctrl+B gönder  diğer her tuş uzak kabuğa gider",
     session_pane_hint_script: "Ctrl+B d: ayrıl  bağlantı betiği çalışıyor — diğer her tuş kabuğu bekler",
@@ -1168,6 +1175,7 @@ pub static ES: Strings = Strings {
 
     // Session pane
     session_pane_title_prefix: "Sesión: ",
+    session_pane_screen: "Sesión",
     session_pane_hint: "Ctrl+B d: separar  Ctrl+B Ctrl+B: enviar Ctrl+B  Esc Esc: separar rápido  las demás teclas van al shell remoto",
     session_pane_hint_alt_screen: "Ctrl+B d: separar  Ctrl+B Ctrl+B: enviar Ctrl+B  las demás teclas van al shell remoto",
     session_pane_hint_script: "Ctrl+B d: separar  el script de conexión está en marcha — las demás teclas esperan al shell",
@@ -1439,6 +1447,7 @@ pub static RU: Strings = Strings {
 
     // Session pane
     session_pane_title_prefix: "Сеанс: ",
+    session_pane_screen: "Сеанс",
     session_pane_hint: "Ctrl+B d: отсоединиться  Ctrl+B Ctrl+B: отправить Ctrl+B  Esc Esc: быстрое отсоединение  все остальные клавиши идут в удалённую оболочку",
     session_pane_hint_alt_screen: "Ctrl+B d: отсоединиться  Ctrl+B Ctrl+B: отправить Ctrl+B  все остальные клавиши идут в удалённую оболочку",
     session_pane_hint_script: "Ctrl+B d: отсоединиться  выполняется скрипт подключения — остальные клавиши ждут оболочку",

@@ -320,6 +320,18 @@ impl SessionPaneState {
         let cursor = Cursor::default().style(Style::default().fg(theme::accent()));
         frame.render_widget(PseudoTerminal::new(self.parser.screen()).block(block).cursor(cursor), area);
     }
+
+    /// The whole frame: the app's header and `footer` around the pane.
+    ///
+    /// One place for both phases of a pane session and for the tests that
+    /// measure it. Each used to call `chrome::render` itself, and all of them
+    /// handed it the title *prefix* as the screen name — so the header read
+    /// `Session:` and the test frames agreed with it.
+    pub fn render_screen(&mut self, frame: &mut Frame, area: Rect, footer: Vec<Line<'static>>, strings: &Strings) {
+        crate::tui::chrome::paint_background(frame, area);
+        let body = crate::tui::chrome::render(frame, area, strings.session_pane_screen, footer, strings);
+        self.render(frame, body, strings);
+    }
 }
 
 /// The pane's own footer, which is also what sizes it — the frame's body rect
@@ -569,17 +581,29 @@ mod tests {
 
         let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("test backend");
         terminal
-            .draw(|frame| {
-                // `render` draws the panel itself, so it takes the body rect
-                // — the same one `viewport` measured the inside of.
-                let body = crate::tui::chrome::render(frame, area, strings.session_pane_title_prefix, hint.clone(), strings);
-                pane.render(frame, body, strings);
-            })
+            // The same call the app makes, so the body rect `render` draws the
+            // panel into is the one `viewport` measured the inside of.
+            .draw(|frame| pane.render_screen(frame, area, hint.clone(), strings))
             .expect("render");
 
         let buffer = terminal.backend().buffer();
         let full_rows = (0..height).filter(|y| (0..width).filter(|x| buffer[(*x, *y)].symbol() == "#").count() == cols as usize).count();
         assert_eq!(full_rows, 1, "the row fits on exactly one line of the pane");
+    }
+
+    /// The header names the screen, as it does everywhere else — not the
+    /// border's prefix with nothing after it.
+    #[test]
+    fn the_header_names_the_screen_rather_than_a_dangling_prefix() {
+        let width = 100u16;
+        let mut pane = SessionPaneState::new("web-1".into(), 40, 10);
+        let mut terminal = Terminal::new(TestBackend::new(width, 24)).expect("test backend");
+        terminal.draw(|frame| pane.render_screen(frame, frame.area(), footer(false, false, &EN), &EN)).expect("render");
+
+        let buffer = terminal.backend().buffer();
+        let header: String = (0..width).map(|x| buffer[(x, 0)].symbol()).collect();
+        assert!(header.trim_end().ends_with(EN.session_pane_screen), "{header:?}");
+        assert!(!header.contains(EN.session_pane_title_prefix.trim()), "{header:?}");
     }
 
     #[test]

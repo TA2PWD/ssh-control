@@ -3395,20 +3395,15 @@ fn pane_viewport(terminal: &TerminalGuard, alt_screen: bool, strings: &'static S
 fn draw_pane_running_script(terminal: &mut TerminalGuard, pane: &mut SessionPaneState, strings: &'static Strings) {
     let _ = terminal.terminal.draw(|frame| {
         let area = frame.area();
-        chrome::paint_background(frame, area);
         let footer = session_pane::script_footer(area.width, strings);
-        let body = chrome::render(frame, area, strings.session_pane_title_prefix, footer, strings);
-        pane.render(frame, body, strings);
+        pane.render_screen(frame, area, footer, strings);
     });
 }
 
 fn draw_pane(terminal: &mut TerminalGuard, pane: &mut SessionPaneState, strings: &'static Strings) {
     let _ = terminal.terminal.draw(|frame| {
-        let area = frame.area();
-        chrome::paint_background(frame, area);
         let footer = session_pane::footer(pane.prefix_armed(), pane.alt_screen(), strings);
-        let body = chrome::render(frame, area, strings.session_pane_title_prefix, footer, strings);
-        pane.render(frame, body, strings);
+        pane.render_screen(frame, frame.area(), footer, strings);
     });
 }
 
