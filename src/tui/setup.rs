@@ -307,13 +307,29 @@ impl SetupState {
         // inside the Settings content pane. Only the first is a pre-unlock
         // screen, so only the first gets the brand block — inside Settings the
         // header above it already names the app.
-        let area = if self.embedded { area } else { chrome::locked_body(frame, area, strings.setup_title, None, strings) };
+        let area = if self.embedded { area } else { chrome::locked_body(frame, area, &self.header(strings), None, strings) };
         match self.step {
             Step::ChooseMode => self.render_choose_mode(frame, area, strings),
             Step::OfferRecovery => self.render_offer_recovery(frame, area, strings),
             Step::Password => self.render_password(frame, area, strings),
             Step::TotpEnroll => self.render_totp_enroll(frame, area, strings),
         }
+    }
+
+    /// What the header says on this step.
+    ///
+    /// The step's name rather than a count: how many steps there are depends
+    /// on the mode and, for mode 1, on whether the user takes a recovery
+    /// password — so "step 2 of 3" could only be told once it was over.
+    fn header(&self, strings: &Strings) -> String {
+        let step = match self.step {
+            Step::ChooseMode => return strings.setup_title.to_string(),
+            Step::OfferRecovery => strings.setup_recovery_title,
+            Step::Password if self.mode == AuthMode::None => strings.setup_recovery_password_label,
+            Step::Password => strings.setup_password_label,
+            Step::TotpEnroll => strings.setup_authenticator_step,
+        };
+        format!("{}{step}", strings.setup_step_prefix)
     }
 
     /// The mode chooser, as a `List` rather than a paragraph of hand-marked
@@ -741,6 +757,33 @@ mod tests {
         terminal.draw(|frame| state.render(frame, frame.area(), &EN)).expect("render");
         let cells: Vec<String> = terminal.backend().buffer().content().iter().map(|c| c.symbol().to_string()).collect();
         cells.chunks(width as usize).map(|row| row.concat()).collect()
+    }
+
+    /// The header follows the wizard. It used to say "Choose a security mode"
+    /// on every step, including above the QR code on the enrolment step.
+    #[test]
+    fn the_header_names_the_step_the_user_is_on() {
+        let header = |state: &mut SetupState| draw_rows(state, 100, 60).swap_remove(0);
+        let step = |name: &str| format!("{}{name}", EN.setup_step_prefix);
+
+        assert!(header(&mut SetupState::new(true)).contains(EN.setup_title));
+
+        let mut state = choose(AuthMode::TotpDaily);
+        let on_password = header(&mut state);
+        assert!(on_password.contains(&step(EN.setup_password_label)), "{on_password:?}");
+        assert!(!on_password.contains(EN.setup_title), "the mode is chosen already");
+
+        enter_password(&mut state, "correct horse");
+        assert_eq!(state.step, Step::TotpEnroll);
+        assert!(header(&mut state).contains(&step(EN.setup_authenticator_step)));
+
+        // Mode 1 asks about a recovery password first, and the password it
+        // then sets is that one.
+        let mut state = choose(AuthMode::None);
+        assert!(header(&mut state).contains(&step(EN.setup_recovery_title)));
+        press(&mut state, KeyCode::Char('y'));
+        assert_eq!(state.step, Step::Password);
+        assert!(header(&mut state).contains(&step(EN.setup_recovery_password_label)));
     }
 
     /// Inside Settings the chooser is the content of the tab the user is

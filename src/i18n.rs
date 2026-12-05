@@ -223,7 +223,13 @@ pub struct Strings {
     pub err_totp_invalid_code: &'static str,
 
     // Security modes and first-run setup
+    /// The header while choosing a mode. Every later step names itself
+    /// instead, after `setup_step_prefix`: `Set up · Password`.
     pub setup_title: &'static str,
+    pub setup_step_prefix: &'static str,
+    /// The enrolment step's name in that header. The other steps reuse the
+    /// labels they already have.
+    pub setup_authenticator_step: &'static str,
     pub setup_intro: &'static str,
     pub setup_choose_hint: &'static str,
     pub setup_no_credential_store: &'static str,
@@ -512,6 +518,8 @@ pub static EN: Strings = Strings {
     err_totp_invalid_code: "Invalid code",
 
     setup_title: "Choose a security mode",
+    setup_step_prefix: "Set up · ",
+    setup_authenticator_step: "Authenticator",
     setup_intro: "This decides what is asked of you each time the app starts. It can be changed later in Settings.",
     setup_choose_hint: "Up/Down to move, Enter to choose, Esc to quit",
     setup_no_credential_store: "That mode needs an OS credential store, and none is reachable here.",
@@ -784,6 +792,8 @@ pub static TR: Strings = Strings {
     err_totp_invalid_code: "Geçersiz kod",
 
     setup_title: "Güvenlik modunu seçin",
+    setup_step_prefix: "Kurulum · ",
+    setup_authenticator_step: "Authenticator",
     setup_intro: "Bu, uygulama her açıldığında sizden ne isteneceğini belirler. Sonradan Ayarlar'dan değiştirilebilir.",
     setup_choose_hint: "Yukarı/Aşağı ile gezin, Enter ile seçin, Esc ile çıkın",
     setup_no_credential_store: "Bu mod işletim sisteminin anahtar deposunu gerektiriyor, burada erişilebilir bir tane yok.",
@@ -1056,6 +1066,8 @@ pub static ES: Strings = Strings {
     err_totp_invalid_code: "Código inválido",
 
     setup_title: "Elige un modo de seguridad",
+    setup_step_prefix: "Configuración · ",
+    setup_authenticator_step: "Autenticador",
     setup_intro: "Esto decide qué se te pide cada vez que arranca la aplicación. Se puede cambiar después en Ajustes.",
     setup_choose_hint: "Arriba/Abajo para moverte, Enter para elegir, Esc para salir",
     setup_no_credential_store: "Ese modo necesita un almacén de credenciales del sistema, y aquí no hay ninguno accesible.",
@@ -1328,6 +1340,8 @@ pub static RU: Strings = Strings {
     err_totp_invalid_code: "Неверный код",
 
     setup_title: "Выберите режим безопасности",
+    setup_step_prefix: "Настройка · ",
+    setup_authenticator_step: "Аутентификатор",
     setup_intro: "Он определяет, что у вас будут спрашивать при каждом запуске. Позже это можно изменить в настройках.",
     setup_choose_hint: "Вверх/Вниз — перемещение, Enter — выбрать, Esc — выйти",
     setup_no_credential_store: "Для этого режима нужно системное хранилище учётных данных, а здесь оно недоступно.",
