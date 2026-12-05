@@ -424,6 +424,16 @@ pub fn hint_line(hint: &str) -> Line<'static> {
     Line::from(spans)
 }
 
+/// `block`, titled `title`, with the first of `status` that fits beside the
+/// title on the right of its top border — or with none, if none does. The rule
+/// `render_list_with_status` spells out, for a panel that is not a list.
+pub fn with_status(block: Block<'static>, title: &str, status: &[&str], width: u16) -> Block<'static> {
+    match status.iter().find(|s| status_title_fits(title, s, width)) {
+        Some(status) => block.title_top(Line::from(Span::styled(pad_title(status), Style::default().fg(theme::text()))).right_aligned()),
+        None => block,
+    }
+}
+
 /// Whether both border titles fit on one row: the two padded titles plus the
 /// two corner columns the border spends.
 fn status_title_fits(title: &str, status: &str, width: u16) -> bool {
@@ -495,10 +505,7 @@ pub fn render_list_with_status(
         Some(line) => focus_panel(title, focused).title_bottom(line),
         None => focus_panel(title, focused),
     };
-    let block = match status.iter().find(|s| status_title_fits(title, s, area.width)) {
-        Some(status) => block.title_top(Line::from(Span::styled(pad_title(status), Style::default().fg(theme::text()))).right_aligned()),
-        None => block,
-    };
+    let block = with_status(block, title, status, area.width);
     if let Some(message) = empty_message.filter(|_| items.is_empty()) {
         let inner = block.inner(area);
         frame.render_widget(block, area);

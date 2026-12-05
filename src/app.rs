@@ -2630,7 +2630,7 @@ impl App {
         let mut cancelled = false;
 
         for (server_name, target, script) in runs {
-            run_state.server_started(&server_name);
+            run_state.server_started(&server_name, strings);
             let target = match target {
                 Ok(target) => target,
                 Err(e) => {
@@ -2714,7 +2714,7 @@ impl App {
         if cancelled {
             run_state.mark_cancelled(strings);
         } else {
-            run_state.mark_finished();
+            run_state.mark_finished(strings);
         }
 
         self.with_unlocked(|u| {

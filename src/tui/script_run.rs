@@ -46,6 +46,62 @@ pub struct ScriptRunState {
     /// Result of the last save attempt, already formatted for the footer.
     /// `app.rs` sets it — the write itself is I/O and does not belong here.
     save_result: Option<(String, bool)>,
+    /// The host the run is on, until the next one starts or the run ends.
+    current: Option<HostTally>,
+    /// How each host that is over came out, in run order. The summary on the
+    /// border is counted from this; nothing else was keeping count, which is
+    /// why finding the host that failed meant scrolling the whole log.
+    verdicts: Vec<Verdict>,
+    cancelled: bool,
+}
+
+/// What is known about the host the run is on so far.
+#[derive(Default)]
+struct HostTally {
+    /// Where its section rule is in the log, so the verdict can be written on
+    /// it once there is one. `None` on a single-host run, which has no rule.
+    rule: Option<usize>,
+    failed: bool,
+    unreached: bool,
+}
+
+/// How one host's part of the run came out.
+///
+/// `Failed` is any step that ran and did not succeed — a non-zero exit, a
+/// timeout, a channel error — even when a later `OnFailure` step cleaned up
+/// after it: a false alarm costs a look at the log, and a failure reported as
+/// `ok` costs finding out later. Skipped steps are not failures; skipping is
+/// what a condition is for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Verdict {
+    Ok,
+    Failed,
+    Unreached,
+    /// Interrupted by a cancel before anything had gone wrong on it. Counted
+    /// as neither: it did not finish, and nothing on it failed.
+    Cancelled,
+}
+
+impl Verdict {
+    /// `✓`/`✗` in the text itself, not only in the colour, so the outcome
+    /// survives `NO_COLOR` and a saved log.
+    fn text(self, strings: &Strings) -> String {
+        match self {
+            Verdict::Ok => format!("✓ {}", strings.script_run_ok),
+            Verdict::Failed => format!("✗ {}", strings.script_run_failed),
+            Verdict::Unreached => format!("✗ {}", strings.script_run_unreached),
+            Verdict::Cancelled => strings.script_run_cancelled.to_string(),
+        }
+    }
+
+    fn style(self) -> Style {
+        let colour = match self {
+            Verdict::Ok => theme::success(),
+            Verdict::Failed | Verdict::Unreached => theme::error(),
+            Verdict::Cancelled => theme::warning(),
+        };
+        Style::default().fg(colour).add_modifier(Modifier::BOLD)
+    }
 }
 
 pub enum ScriptRunOutcome {
@@ -88,6 +144,35 @@ impl ScriptRunState {
             viewport: (0, 0),
             save_path: None,
             save_result: None,
+            current: None,
+            verdicts: Vec::new(),
+            cancelled: false,
+        }
+    }
+
+    /// The host the events are about. Created on demand so a step reported
+    /// without a `server_started` before it still counts.
+    fn host(&mut self) -> &mut HostTally {
+        self.current.get_or_insert_with(HostTally::default)
+    }
+
+    /// Settles the current host's verdict: counts it, and writes it on the
+    /// end of its section rule, where someone scanning a fleet run's log for
+    /// the one that failed will see it.
+    fn close_host(&mut self, interrupted: bool, strings: &Strings) {
+        let Some(host) = self.current.take() else { return };
+        let verdict = if host.unreached {
+            Verdict::Unreached
+        } else if host.failed {
+            Verdict::Failed
+        } else if interrupted {
+            Verdict::Cancelled
+        } else {
+            Verdict::Ok
+        };
+        self.verdicts.push(verdict);
+        if let Some(line) = host.rule.and_then(|i| self.log.get_mut(i)) {
+            line.spans.push(Span::styled(format!(" {}", verdict.text(strings)), verdict.style()));
         }
     }
 
@@ -96,9 +181,11 @@ impl ScriptRunState {
     /// Only drawn for a fleet run: with a single target the panel title already
     /// names the server, and a `(1/1)` rule over every ordinary run would be a
     /// row of noise where there used to be output.
-    pub fn server_started(&mut self, name: &str) {
+    pub fn server_started(&mut self, name: &str, strings: &Strings) {
+        self.close_host(false, strings);
         self.current_target += 1;
         if self.total_targets <= 1 {
+            self.current = Some(HostTally::default());
             return;
         }
         self.flush_partial();
@@ -109,6 +196,7 @@ impl ScriptRunState {
             format!("── {name} ({}/{}) ──", self.current_target, self.total_targets),
             Style::default().fg(theme::accent()).add_modifier(Modifier::BOLD),
         )));
+        self.current = Some(HostTally { rule: Some(self.log.len() - 1), ..HostTally::default() });
     }
 
     pub fn step_started(&mut self, command: &str) {
@@ -133,11 +221,16 @@ impl ScriptRunState {
         }
     }
 
+    /// The mark is in the text as well as the colour, so `[exit 1]` reads as
+    /// a failure with `NO_COLOR` set and in a saved log.
     pub fn step_finished(&mut self, exit_code: i32, strings: &Strings) {
         self.flush_partial();
-        let color = if exit_code == 0 { theme::success() } else { theme::error() };
+        let (mark, color) = if exit_code == 0 { ("✓", theme::success()) } else { ("✗", theme::error()) };
+        if exit_code != 0 {
+            self.host().failed = true;
+        }
         self.log.push(Line::from(Span::styled(
-            format!("[{}{exit_code}]", strings.log_exit_prefix),
+            format!("{mark} [{}{exit_code}]", strings.log_exit_prefix),
             Style::default().fg(color),
         )));
     }
@@ -146,6 +239,7 @@ impl ScriptRunState {
     /// did not finish, and the next step's `OnFailure` will see it that way.
     pub fn step_timed_out(&mut self, seconds: u64, strings: &Strings) {
         self.flush_partial();
+        self.host().failed = true;
         self.log.push(Line::from(Span::styled(
             format!("{}{seconds}{}", strings.log_timed_out_prefix, strings.log_timed_out_suffix),
             Style::default().fg(theme::error()),
@@ -158,6 +252,7 @@ impl ScriptRunState {
 
     pub fn step_error(&mut self, message: &str, strings: &Strings) {
         self.flush_partial();
+        self.host().failed = true;
         self.log.push(Line::from(Span::styled(
             format!("{}{message}", strings.log_error_prefix),
             Style::default().fg(theme::error()),
@@ -170,6 +265,7 @@ impl ScriptRunState {
     /// are the reason someone started a fleet run, and one unreachable box must
     /// not end it. Only `Esc`/`Ctrl+C` stops everything.
     pub fn server_connect_error(&mut self, message: &str, strings: &Strings) {
+        self.host().unreached = true;
         self.log.push(Line::from(Span::styled(
             format!("{}{message}", strings.log_error_prefix),
             Style::default().fg(theme::error()),
@@ -178,11 +274,12 @@ impl ScriptRunState {
 
     pub fn connect_error(&mut self, message: &str, strings: &Strings) {
         self.server_connect_error(message, strings);
-        self.finished = true;
+        self.mark_finished(strings);
     }
 
-    pub fn mark_finished(&mut self) {
+    pub fn mark_finished(&mut self, strings: &Strings) {
         self.flush_partial();
+        self.close_host(false, strings);
         self.finished = true;
     }
 
@@ -194,7 +291,48 @@ impl ScriptRunState {
     pub fn mark_cancelled(&mut self, strings: &Strings) {
         self.flush_partial();
         self.log.push(Line::from(Span::styled(strings.log_cancelled, Style::default().fg(theme::warning()))));
+        self.close_host(true, strings);
+        self.cancelled = true;
         self.finished = true;
+    }
+
+    /// The verdict for the panel's border, as candidates longest first — the
+    /// list panels' rule, so a narrow frame gets the short form instead of a
+    /// summary drawn through the title. Empty until the run is over.
+    fn summary(&self, strings: &Strings) -> Vec<String> {
+        if !self.finished {
+            return Vec::new();
+        }
+        // One host: its verdict is the whole story, and `ok: 1` would be a
+        // count of one.
+        if self.total_targets <= 1 {
+            return match self.verdicts.first() {
+                Some(verdict) => vec![verdict.text(strings)],
+                None if self.cancelled => vec![strings.script_run_cancelled.to_string()],
+                None => Vec::new(),
+            };
+        }
+        let count = |v: Verdict| self.verdicts.iter().filter(|x| **x == v).count();
+        let (ok, failed, unreached) = (count(Verdict::Ok), count(Verdict::Failed), count(Verdict::Unreached));
+
+        let mut full = Vec::new();
+        let mut short = Vec::new();
+        if self.cancelled {
+            full.push(strings.script_run_cancelled.to_string());
+            short.push(strings.script_run_cancelled.to_string());
+        }
+        for (n, verdict) in [(ok, Verdict::Ok), (failed, Verdict::Failed), (unreached, Verdict::Unreached)] {
+            if n > 0 {
+                full.push(format!("{}: {n}", verdict.text(strings)));
+            }
+        }
+        if ok > 0 {
+            short.push(format!("✓ {ok}"));
+        }
+        if failed + unreached > 0 {
+            short.push(format!("✗ {}", failed + unreached));
+        }
+        vec![full.join("  "), short.join("  ")]
     }
 
     /// Total rows the log occupies at the width of the last frame.
@@ -349,7 +487,11 @@ impl ScriptRunState {
             }
         };
 
-        let body = chrome::render(frame, area, strings.script_run_title, vec![footer_line], strings);
+        // "Running script" over a run that ended is the screen stating
+        // something false; once it is over, the header and title stop saying
+        // it and the border says how it went.
+        let screen_title = if self.finished { strings.script_run_done_title } else { strings.script_run_title };
+        let body = chrome::render(frame, area, screen_title, vec![footer_line], strings);
 
         // A fleet run names its progress rather than one server: the section
         // rules in the log say which host each block belongs to, and a title
@@ -359,8 +501,10 @@ impl ScriptRunState {
         } else {
             self.server_name.clone()
         };
-        let title = format!("{}— {subject} / {} ", strings.script_run_title, self.script_name);
-        let block = widgets::panel(&title);
+        let title = format!("{screen_title}— {subject} / {} ", self.script_name);
+        let summary = self.summary(strings);
+        let summary: Vec<&str> = summary.iter().map(String::as_str).collect();
+        let block = widgets::with_status(widgets::panel(&title), &title, &summary, body.width);
         // Stashed before anything reads it, and taken from the block itself
         // rather than guessed: `total_rows` and the paging keys both measure
         // against the frame the user is actually looking at, and the panel's
@@ -409,7 +553,7 @@ mod tests {
     fn a_fleet_run_names_every_host_in_the_log() {
         let mut state = ScriptRunState::new(Uuid::new_v4(), Uuid::new_v4(), "web-1".into(), "deploy".into(), 3);
         for host in ["web-1", "web-2", "db-1"] {
-            state.server_started(host);
+            state.server_started(host, &EN);
             state.output(b"ok\n");
         }
 
@@ -425,7 +569,7 @@ mod tests {
     #[test]
     fn a_single_host_run_gets_no_section_rule() {
         let mut state = ScriptRunState::new(Uuid::new_v4(), Uuid::new_v4(), "web-1".into(), "deploy".into(), 1);
-        state.server_started("web-1");
+        state.server_started("web-1", &EN);
         state.output(b"ok\n");
 
         assert_eq!(state.plain_text(), "ok\n");
@@ -436,7 +580,7 @@ mod tests {
     #[test]
     fn an_unreachable_host_does_not_finish_the_run() {
         let mut state = ScriptRunState::new(Uuid::new_v4(), Uuid::new_v4(), "web-1".into(), "deploy".into(), 2);
-        state.server_started("web-1");
+        state.server_started("web-1", &EN);
         state.server_connect_error("no route to host", &EN);
 
         assert!(!state.finished, "the next host still has to be tried");
@@ -452,7 +596,7 @@ mod tests {
     #[test]
     fn a_long_run_can_be_read_from_the_top() {
         let mut state = run_with(500);
-        state.mark_finished();
+        state.mark_finished(&EN);
 
         let tail = render(&mut state, 40, 12);
         assert!(tail.contains("line-499"), "the default view is the tail");
@@ -508,7 +652,7 @@ mod tests {
         assert!(state.is_scrolled_back(), "a running script can still be scrolled");
         assert!(matches!(press(&mut state, KeyCode::Enter), ScriptRunOutcome::None));
 
-        state.mark_finished();
+        state.mark_finished(&EN);
         assert!(matches!(press(&mut state, KeyCode::Enter), ScriptRunOutcome::Close));
     }
 
@@ -530,7 +674,7 @@ mod tests {
     #[test]
     fn the_save_prompt_takes_the_keys_the_screen_would_otherwise_use() {
         let mut state = run_with(50);
-        state.mark_finished();
+        state.mark_finished(&EN);
         render(&mut state, 40, 12);
 
         press(&mut state, KeyCode::Char('s'));
@@ -556,7 +700,7 @@ mod tests {
         press(&mut state, KeyCode::Char('s'));
         assert!(state.save_path.is_none());
 
-        state.mark_finished();
+        state.mark_finished(&EN);
         press(&mut state, KeyCode::Char('s'));
         assert!(state.save_path.is_some());
     }
@@ -564,7 +708,7 @@ mod tests {
     #[test]
     fn escape_abandons_the_prompt_without_saving() {
         let mut state = run_with(5);
-        state.mark_finished();
+        state.mark_finished(&EN);
         render(&mut state, 40, 12);
         press(&mut state, KeyCode::Char('s'));
         assert!(matches!(press(&mut state, KeyCode::Esc), ScriptRunOutcome::None));
@@ -583,7 +727,7 @@ mod tests {
     #[test]
     fn the_footer_reports_where_the_log_went() {
         let mut state = run_with(2);
-        state.mark_finished();
+        state.mark_finished(&EN);
         state.save_succeeded("/tmp/run.log", &EN);
         assert!(render(&mut state, 60, 12).contains("/tmp/run.log"));
 
@@ -612,7 +756,7 @@ mod tests {
         state.output("start ".as_bytes());
         state.output("filler ".repeat(200).as_bytes());
         state.output(b"end\n");
-        state.mark_finished();
+        state.mark_finished(&EN);
 
         render(&mut state, 40, 12);
         assert!(state.max_scroll() > 0, "a wrapped line has rows to scroll through");
@@ -637,6 +781,105 @@ mod tests {
         assert!(screen.contains("cancelled"));
         assert!(screen.contains("line-0"), "the output collected so far survives");
         assert!(matches!(press(&mut state, KeyCode::Esc), ScriptRunOutcome::Close));
+    }
+
+    /// web-1 succeeds, web-2 fails a step, db-1 never answers.
+    fn fleet_with_one_of_each() -> ScriptRunState {
+        let mut state = ScriptRunState::new(Uuid::new_v4(), Uuid::new_v4(), "web-1".into(), "deploy".into(), 3);
+        state.server_started("web-1", &EN);
+        state.step_started("systemctl restart app");
+        state.step_finished(0, &EN);
+        state.server_started("web-2", &EN);
+        state.step_started("systemctl restart app");
+        state.step_finished(1, &EN);
+        state.server_started("db-1", &EN);
+        state.server_connect_error("no route to host", &EN);
+        state
+    }
+
+    /// The header and the title said "Running script" over a run that had
+    /// ended, and nothing on screen said how it went.
+    #[test]
+    fn a_finished_run_stops_saying_it_is_running() {
+        let mut state = ScriptRunState::new(Uuid::new_v4(), Uuid::new_v4(), "web-1".into(), "deploy".into(), 1);
+        state.server_started("web-1", &EN);
+        state.step_started("uptime");
+        assert!(render(&mut state, 80, 12).contains(EN.script_run_title.trim()), "still running");
+
+        state.step_finished(0, &EN);
+        state.mark_finished(&EN);
+        let screen = render(&mut state, 80, 12);
+        assert!(!screen.contains(EN.script_run_title.trim()), "the run is over");
+        assert!(screen.contains(EN.script_run_done_title.trim()));
+        assert!(screen.contains(&format!("✓ {}", EN.script_run_ok)), "and it went fine");
+    }
+
+    /// On a fleet run the border counts the outcomes, and each host's rule in
+    /// the log carries its own — the host that failed no longer has to be
+    /// found by reading every block.
+    #[test]
+    fn a_fleet_run_says_how_each_host_went() {
+        let mut state = fleet_with_one_of_each();
+        state.mark_finished(&EN);
+
+        let screen = render(&mut state, 100, 20);
+        assert!(screen.contains("✓ ok: 1  ✗ failed: 1  ✗ not reached: 1"), "{screen}");
+
+        let text = state.plain_text();
+        assert!(text.contains("── web-1 (1/3) ── ✓ ok\n"), "{text}");
+        assert!(text.contains("── web-2 (2/3) ── ✗ failed\n"), "{text}");
+        assert!(text.contains("── db-1 (3/3) ── ✗ not reached\n"), "{text}");
+    }
+
+    /// A summary that does not fit beside the title is not drawn through it:
+    /// the short form takes its place, the list panels' rule.
+    #[test]
+    fn a_narrow_frame_gets_the_short_summary() {
+        let mut state = fleet_with_one_of_each();
+        state.mark_finished(&EN);
+
+        let screen = render(&mut state, 60, 20);
+        assert!(screen.contains("✓ 1  ✗ 2"), "{screen}");
+        assert!(!screen.contains("failed: 1"), "the long form does not fit");
+    }
+
+    /// A cancel says so on the border, keeps the count of the hosts that
+    /// finished, and does not count the one it interrupted as either.
+    #[test]
+    fn a_cancelled_fleet_run_says_so_and_counts_what_finished() {
+        let mut state = ScriptRunState::new(Uuid::new_v4(), Uuid::new_v4(), "web-1".into(), "deploy".into(), 3);
+        state.server_started("web-1", &EN);
+        state.step_finished(0, &EN);
+        state.server_started("web-2", &EN);
+        state.step_started("sleep 300");
+        state.mark_cancelled(&EN);
+
+        assert!(render(&mut state, 100, 20).contains("cancelled  ✓ ok: 1"));
+        assert!(state.plain_text().contains("── web-2 (2/3) ── cancelled\n"));
+    }
+
+    /// A step that failed is a failed host, even when an `OnFailure` step
+    /// cleaned up after it successfully: the thing the script was for did
+    /// not happen.
+    #[test]
+    fn a_host_whose_cleanup_succeeded_still_failed() {
+        let mut state = ScriptRunState::new(Uuid::new_v4(), Uuid::new_v4(), "web-1".into(), "deploy".into(), 1);
+        state.server_started("web-1", &EN);
+        state.step_finished(1, &EN);
+        state.step_finished(0, &EN);
+        state.mark_finished(&EN);
+        assert!(render(&mut state, 80, 12).contains(&format!("✗ {}", EN.script_run_failed)));
+    }
+
+    /// Green and red do not survive `NO_COLOR` or a saved log; the mark does.
+    #[test]
+    fn an_exit_line_says_how_the_step_went_without_colour() {
+        let mut state = run_with(0);
+        state.step_finished(0, &EN);
+        state.step_finished(2, &EN);
+        let text = state.plain_text();
+        assert!(text.contains(&format!("✓ [{}0]", EN.log_exit_prefix)), "{text}");
+        assert!(text.contains(&format!("✗ [{}2]", EN.log_exit_prefix)), "{text}");
     }
 
     /// A partial line with no trailing newline is still output worth keeping —
