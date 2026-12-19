@@ -10,7 +10,7 @@
 
 use std::io::{BufRead, IsTerminal, Write};
 
-use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use crossterm::event::{KeyCode, KeyModifiers};
 use zeroize::Zeroizing;
 
 use crate::app::{App, AppState, Screen};
@@ -82,12 +82,9 @@ impl Prompt for TerminalPrompt {
         let _raw = RawMode::enable()?;
         let mut buffer = Zeroizing::new(String::new());
         loop {
-            let Event::Key(key) = event::read().map_err(AppError::Io)? else {
+            let Some(key) = crate::terminal::read_key()? else {
                 continue;
             };
-            if key.kind != KeyEventKind::Press {
-                continue;
-            }
             match key.code {
                 KeyCode::Enter => break,
                 KeyCode::Esc => return Ok(None),

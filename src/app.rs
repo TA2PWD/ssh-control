@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{self, KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::Rect;
 use russh::ChannelMsg;
 use tokio::time::MissedTickBehavior;
@@ -22,7 +22,7 @@ use crate::i18n::{Lang, Strings};
 use crate::ssh;
 use crate::session;
 use crate::ssh::script_runner::{self, OwnedRunEvent, ScriptVars};
-use crate::terminal::TerminalGuard;
+use crate::terminal::{TerminalGuard, read_key};
 use crate::totp::{self, AuthMode};
 use crate::tui::chrome;
 use crate::tui::confirm::{ConfirmOutcome, ConfirmState};
@@ -427,8 +427,7 @@ impl App {
             self.draw(terminal)?;
 
             if event::poll(Duration::from_millis(200)).map_err(AppError::Io)?
-                && let Event::Key(key) = event::read().map_err(AppError::Io)?
-                && key.kind == KeyEventKind::Press
+                && let Some(key) = read_key()?
             {
                 self.last_activity = Instant::now();
                 self.handle_key(key, terminal).await?;
@@ -1044,7 +1043,15 @@ impl App {
         };
         match next {
             NextStep::Connect(id) => self.connect_flow(terminal, id).await?,
-            NextStep::ConnectPane(id) => self.pane_connect_flow(terminal, id).await?,
+            NextStep::ConnectPane(id) => {
+                // The pane promises the remote the bytes plain `ssh` would
+                // send, and `vt_input` can only give it those from the keys a
+                // terminal reports by default.
+                terminal.plain_keys()?;
+                let ended = self.pane_connect_flow(terminal, id).await;
+                terminal.enhance_keys()?;
+                ended?
+            }
             NextStep::RunScript { origin_server_id, script_id, targets } => {
                 self.run_script_flow(terminal, origin_server_id, script_id, targets).await?
             }
@@ -3392,8 +3399,8 @@ fn redraw_and_poll_cancel(
 fn cancel_requested() -> bool {
     let mut cancel = false;
     while event::poll(Duration::ZERO).unwrap_or(false) {
-        match event::read() {
-            Ok(Event::Key(key)) if key.kind == KeyEventKind::Press => {
+        match read_key() {
+            Ok(Some(key)) => {
                 let ctrl_c = key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL);
                 if key.code == KeyCode::Esc || ctrl_c {
                     cancel = true;
@@ -3411,7 +3418,7 @@ fn cancel_requested() -> bool {
 /// Asks about every file that would be replaced. Returns `false` if the user
 /// cancelled the whole transfer.
 ///
-/// A blocking `event::read()` is right here: the run loop is not running, and
+/// A blocking read is right here: the run loop is not running, and
 /// this is the one moment the flow genuinely has nothing to do but wait.
 fn resolve_conflicts(
     terminal: &mut TerminalGuard,
@@ -3437,12 +3444,9 @@ fn resolve_conflicts(
                         prompt.render(frame, area, strings);
                     });
 
-                    let Event::Key(key) = event::read().map_err(AppError::Io)? else {
+                    let Some(key) = read_key()? else {
                         continue;
                     };
-                    if key.kind != KeyEventKind::Press {
-                        continue;
-                    }
                     match prompt.handle_key(key) {
                         OverwriteChoice::None => continue,
                         OverwriteChoice::Cancel => return Ok(false),
@@ -3588,8 +3592,8 @@ fn collect_pane_bytes(outcome: PaneOutcome, out: &mut Vec<u8>) -> bool {
 fn poll_pane_keys(pane: &mut SessionPaneState, now: Instant, out: &mut Vec<u8>) -> bool {
     let mut detach = false;
     while event::poll(Duration::ZERO).unwrap_or(false) {
-        match event::read() {
-            Ok(Event::Key(key)) if key.kind == KeyEventKind::Press => {
+        match read_key() {
+            Ok(Some(key)) => {
                 detach |= collect_pane_bytes(pane.handle_key(key, now), out);
             }
             Ok(_) => {}
@@ -3631,8 +3635,8 @@ fn is_cancel_key(key: KeyEvent) -> bool {
 fn poll_run_keys(run_state: &mut ScriptRunState) -> bool {
     let mut cancel = false;
     while event::poll(Duration::ZERO).unwrap_or(false) {
-        match event::read() {
-            Ok(Event::Key(key)) if key.kind == KeyEventKind::Press => {
+        match read_key() {
+            Ok(Some(key)) => {
                 if is_cancel_key(key) {
                     cancel = true;
                 } else {

@@ -92,7 +92,7 @@ from a service manager.
 | Screen | Keys |
 |---|---|
 | Server list | `Enter` connect · `t` connect the other way · `/` search · `a` add · `e` edit · `d` delete · `s` scripts · `f` files · `l` lock · `F1` settings · `q` quit |
-| Forms | `Tab` next field · `Ctrl+Enter` save · `Esc` cancel |
+| Forms | `Tab` next field · `Ctrl+S` save (`Ctrl+Enter` too, where the terminal can tell it from `Enter`) · `Esc` cancel |
 | Script list | `Enter` run · `m` run on several servers · `a` add · `e` edit · `d` delete · `Esc` back |
 | Step editor | `←`/`→` change condition · `Ctrl+↑`/`Ctrl+↓` reorder · `Esc` cancel |
 | Run log | `↑`/`↓` `PgUp`/`PgDn` `Home` scroll · `End` follow the tail |

@@ -12,14 +12,13 @@
 //! connect modes, and it is why only one of them can promise fidelity.
 //!
 //! **What a legacy terminal cannot tell apart, this cannot either.**
-//! `ratatui::try_init` enables raw mode and the alternate screen and nothing
-//! else — no keyboard enhancement flags — so `Ctrl+I` arrives as `Tab`,
-//! `Ctrl+M` as `Enter` and `Ctrl+[` as `Esc`. Those collisions are what the
-//! wire itself carries without the kitty protocol, so the remote sees exactly
-//! what it would see under plain `ssh` from the same terminal. Pushing the
-//! flags to resolve them would change how the *whole app* reads keys (every
-//! `event::read` call site would start seeing releases and repeats), which is
-//! issue #38's problem and not this one's.
+//! The app turns the keyboard enhancement flags off for as long as a pane is
+//! open, so `Ctrl+I` arrives as `Tab`, `Ctrl+M` as `Enter` and `Ctrl+[` as
+//! `Esc`. Those collisions are what the wire itself carries without the kitty
+//! protocol, so the remote sees exactly what it would see under plain `ssh`
+//! from the same terminal. With the flags on, keys would arrive that have no
+//! byte to go back to: `Ctrl+/` as a slash, and `Ctrl` with a Cyrillic letter
+//! as the letter, where the terminal itself would have sent the control code.
 //!
 //! There is no mouse reporting and no bracketed paste for the same reason:
 //! neither is enabled, so neither can be forwarded. A paste arrives as a burst
@@ -106,6 +105,9 @@ fn control_byte(c: char) -> Option<u8> {
         '^' => Some(0x1e),
         '_' => Some(0x1f),
         '?' => Some(0x7f),
+        // Crossterm's names for the bytes 0x1c to 0x1f, whichever of the keys
+        // that send them was pressed: `Ctrl+\` is reported as `Ctrl+4`.
+        '4'..='7' => Some(c as u8 - b'4' + 0x1c),
         _ => None,
     }
 }
@@ -221,6 +223,15 @@ mod tests {
         assert_eq!(with(KeyCode::Char('^'), KeyModifiers::CONTROL), Some(vec![0x1e]));
         assert_eq!(with(KeyCode::Char('_'), KeyModifiers::CONTROL), Some(vec![0x1f]));
         assert_eq!(with(KeyCode::Char('?'), KeyModifiers::CONTROL), Some(vec![0x7f]));
+    }
+
+    /// `Ctrl+\` is how a program that ignores `Ctrl+C` is stopped, and it used
+    /// to type a `4`.
+    #[test]
+    fn the_control_codes_crossterm_names_after_digits_are_carried() {
+        for (c, byte) in [('4', 0x1c), ('5', 0x1d), ('6', 0x1e), ('7', 0x1f)] {
+            assert_eq!(with(KeyCode::Char(c), KeyModifiers::CONTROL), Some(vec![byte]), "Ctrl+{c}");
+        }
     }
 
     /// A combination with no control code sends the plain character, which is
