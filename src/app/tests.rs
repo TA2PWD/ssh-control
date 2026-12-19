@@ -4,18 +4,17 @@
 //! crate's `pub` surface, and `AppState`, `Screen` and `NextStep` are
 //! `pub(crate)` precisely because nothing outside should name them.
 //!
-//! **Every fixture here is a password-only vault, and that is load-bearing.**
-//! `resolve_initial_state` only reaches for the OS credential store when the
-//! vault carries a device slot, and `reconcile_device_state` returns early
-//! without one — so nothing in this file touches the user's real keyring. A
-//! test that needed a device slot would not be hermetic and does not belong
-//! here.
+//! Nothing here touches the user's real keyring: in unit tests `DeviceStore`
+//! sits on an in-memory stand-in (`config::device`), one per test thread. That
+//! is what lets modes 1 and 4 be driven here at all.
 
 use super::*;
 use crate::config::model::{AuthMethod, ForwardKind, ScriptStep, ServerEntry, StepCondition, SystemInfo};
 use crate::tui::server_form::ServerFormData;
 
 const PASSWORD: &str = "correct horse battery";
+/// 160 bits, like a real one: `totp-rs` refuses to make codes from fewer than 128.
+const SECRET: &str = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP";
 
 /// A vault on disk plus an `App` sitting on its lock screen.
 ///
@@ -168,7 +167,7 @@ fn a_newer_schema_leaves_the_lock_screen_for_a_screen_that_explains() {
 #[test]
 fn a_two_factor_vault_stops_at_the_second_factor() {
     let (_dir, mut app) = password_vault(|c| {
-        c.totp = Some(TotpConfig { secret_base32: Secret::from("JBSWY3DPEHPK3PXP".to_string()) });
+        c.totp = Some(TotpConfig::new(Secret::from(SECRET.to_string())));
     });
     type_password(&mut app, PASSWORD);
     assert_eq!(screen_name(&app), "TotpPrompt");
@@ -186,7 +185,7 @@ fn a_two_factor_vault_stops_at_the_second_factor() {
 #[test]
 fn cancelling_the_second_factor_relocks_the_vault() {
     let (_dir, mut app) = password_vault(|c| {
-        c.totp = Some(TotpConfig { secret_base32: Secret::from("JBSWY3DPEHPK3PXP".to_string()) });
+        c.totp = Some(TotpConfig::new(Secret::from(SECRET.to_string())));
     });
     type_password(&mut app, PASSWORD);
 
@@ -657,13 +656,148 @@ fn a_failed_security_mode_change_rolls_back_completely() {
     app.apply_local_step(NextStep::ChangeSecurityMode {
         mode: AuthMode::PasswordTotp,
         password: None,
-        totp_secret: Some(Zeroizing::new("JBSWY3DPEHPK3PXP".to_string())),
+        totp_secret: Some(Zeroizing::new(SECRET.to_string())),
     })
     .expect("step");
 
     assert!(unlocked(&app).config.totp.is_none(), "the second factor must not survive a failed write");
     assert_eq!(unlocked(&app).slots.len(), slots_before);
     assert_eq!(app.current_auth_mode(), AuthMode::Password);
+}
+
+/// Switches mode the way the wizard does when it has nothing left to ask.
+fn switch_mode(app: &mut App, mode: AuthMode) {
+    app.apply_local_step(NextStep::ChangeSecurityMode { mode, password: None, totp_secret: None }).expect("step");
+}
+
+fn settings_error(app: &App) -> Option<&str> {
+    match &unlocked(app).screen {
+        Screen::Settings(settings) => settings.error.as_deref(),
+        _ => panic!("expected the settings screen"),
+    }
+}
+
+/// Closes the app and starts it again on the same vault, the way the next
+/// launch would. The old one goes first: it holds the vault lock.
+fn relaunch(dir: &tempfile::TempDir, app: App) -> App {
+    drop(app);
+    App::new(ConfigStore::new(dir.path().join("config.enc")))
+}
+
+/// A mode 3 vault, open, on the settings screen.
+///
+/// Its password slot is cheap to open on purpose: the tests on it open the
+/// vault dozens of times, and the real cost is most of a second each in a debug
+/// build.
+fn two_factor_vault_in_settings() -> (tempfile::TempDir, App) {
+    const CHEAP: KdfParams = KdfParams { m_cost: 64, t_cost: 1, p_cost: 1 };
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("config.enc");
+    {
+        let store = ConfigStore::new(path.clone());
+        let mut unlocked = store.init_slots(|mk| Ok(vec![keyslot::wrap_password(PASSWORD, CHEAP, mk)?])).expect("init");
+        unlocked.config.totp = Some(TotpConfig::new(Secret::from(SECRET.to_string())));
+        store.save(&unlocked.config, &unlocked.master_key, &unlocked.slots).expect("save");
+    }
+    let mut app = App::new(ConfigStore::new(path));
+    type_password(&mut app, PASSWORD);
+    app.verify_totp_prompt(&totp::current_code(SECRET));
+    press(&mut app, KeyEvent::from(KeyCode::F(1)));
+    assert_eq!(screen_name(&app), "Settings");
+    (dir, app)
+}
+
+/// Every mode to every mode, with nothing typed (#46). After each one the mode
+/// reported has to be the mode chosen, both credentials have to survive, and
+/// the next launch has to ask for exactly what that mode asks for.
+#[test]
+fn every_mode_change_keeps_both_credentials_and_asks_for_the_right_thing() {
+    const MODES: [AuthMode; 4] = [AuthMode::None, AuthMode::Password, AuthMode::PasswordTotp, AuthMode::TotpDaily];
+    for from in MODES {
+        for to in MODES {
+            let (dir, mut app) = two_factor_vault_in_settings();
+            for mode in [from, to] {
+                switch_mode(&mut app, mode);
+                assert_eq!(settings_error(&app), None, "{from:?} -> {to:?}");
+                assert_eq!(app.current_auth_mode(), mode, "{from:?} -> {to:?}");
+            }
+
+            let mut app = relaunch(&dir, app);
+            match to {
+                AuthMode::None => {}
+                AuthMode::Password | AuthMode::PasswordTotp => {
+                    assert_eq!(screen_name(&app), "Locked", "{from:?} -> {to:?}");
+                    type_password(&mut app, PASSWORD);
+                }
+                AuthMode::TotpDaily => {
+                    assert_eq!(screen_name(&app), "LockedTotpDaily", "{from:?} -> {to:?}");
+                    app.try_totp_daily_unlock(&totp::current_code(SECRET));
+                }
+            }
+            if to == AuthMode::PasswordTotp {
+                assert_eq!(screen_name(&app), "TotpPrompt", "{from:?} -> {to:?}");
+                app.verify_totp_prompt(&totp::current_code(SECRET));
+            }
+            assert_eq!(screen_name(&app), "MainMenu", "{from:?} -> {to:?}");
+
+            let u = unlocked(&app);
+            assert_eq!(u.config.totp.as_ref().expect("the authenticator is kept").secret_base32.as_str(), SECRET);
+            let slot = keyslot::find(&u.slots, SLOT_PASSWORD).expect("the password is kept");
+            assert!(keyslot::unwrap_password(slot, PASSWORD).is_ok(), "{from:?} -> {to:?}");
+        }
+    }
+}
+
+/// Modes 1 and 4 share one credential-store entry, so a change between them
+/// overwrites it before the vault is saved. If the save then fails, the vault
+/// on disk still needs the *old* key — and in mode 1 with no password it is
+/// the only key there is. Deleting the entry there lost the vault.
+#[test]
+fn a_failed_change_puts_the_old_device_key_back() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut app = App::new(ConfigStore::new(dir.path().join("config.enc")));
+    app.create_vault(AuthMode::None, None, None);
+    press(&mut app, KeyEvent::from(KeyCode::F(1)));
+    block_saves(&dir);
+
+    switch_mode(&mut app, AuthMode::None);
+    assert!(settings_error(&app).is_some(), "the blocked save has to be what failed");
+
+    let app = relaunch(&dir, app);
+    assert_eq!(screen_name(&app), "MainMenu", "the vault still opens with the key it was written with");
+}
+
+/// The wizard never gets here, but the result would be a weaker mode under the
+/// chosen one's name: mode 4 with no secret in its entry *is* mode 1.
+#[test]
+fn a_mode_missing_a_credential_it_needs_is_refused() {
+    let (_dir, mut app) = password_vault(|_| {});
+    type_password(&mut app, PASSWORD);
+    press(&mut app, KeyEvent::from(KeyCode::F(1)));
+
+    for mode in [AuthMode::PasswordTotp, AuthMode::TotpDaily] {
+        switch_mode(&mut app, mode);
+        assert!(settings_error(&app).is_some(), "{mode:?} has no authenticator to use");
+        assert_eq!(app.current_auth_mode(), AuthMode::Password);
+    }
+}
+
+/// Re-enrolling a machine copies the secret into the credential store only when
+/// the mode uses it. An entry with a secret in it *is* mode 4, so one merely
+/// being kept would change the vault's mode behind the user's back.
+#[test]
+fn re_enrolling_a_mode_one_vault_does_not_turn_it_into_mode_four() {
+    let (dir, mut app) = two_factor_vault_in_settings();
+    switch_mode(&mut app, AuthMode::None);
+    app.store.device_store().expect("store").delete();
+
+    let mut app = relaunch(&dir, app);
+    assert_eq!(screen_name(&app), "Locked", "no entry, so the password is the way in");
+    type_password(&mut app, PASSWORD);
+    assert_eq!(screen_name(&app), "MainMenu", "and no code is asked for after it");
+
+    let app = relaunch(&dir, app);
+    assert_eq!(screen_name(&app), "MainMenu", "the next launch opens with no prompt again");
 }
 
 #[test]

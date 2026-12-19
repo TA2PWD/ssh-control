@@ -22,6 +22,10 @@ use sha2::Sha256;
 use zeroize::Zeroizing;
 
 use super::secret::Secret;
+#[cfg(not(test))]
+use keyring::Entry;
+#[cfg(test)]
+use memory_entry::Entry;
 use crate::crypto::kdf::KEY_LEN;
 use crate::error::{AppError, Result};
 
@@ -41,7 +45,7 @@ const HKDF_INFO: &[u8] = b"ssh-control device slot v1";
 /// package does not make this true — the daemon has to be running and unlocked,
 /// which normally happens at graphical login.
 pub fn credential_store_available() -> bool {
-    keyring::Entry::store_status().is_ok()
+    Entry::store_status().is_ok()
 }
 
 /// Everything about this device's relationship to one vault. Serialised as a
@@ -146,14 +150,14 @@ pub fn device_kek(device_key: &[u8; DEVICE_KEY_LEN], salt: &[u8; 16]) -> Result<
 
 /// One vault's entry in the OS credential store.
 pub struct DeviceStore {
-    entry: keyring::Entry,
+    entry: Entry,
 }
 
 impl DeviceStore {
     /// `vault_id` scopes the entry so two vaults on one machine — say a
     /// personal one and one under `--config` — never share device state.
     pub fn open(vault_id: &str) -> Result<Self> {
-        let entry = keyring::Entry::new(KEYRING_SERVICE, vault_id)
+        let entry = Entry::new(KEYRING_SERVICE, vault_id)
             .map_err(|e| AppError::Keyring(e.to_string()))?;
         Ok(Self { entry })
     }
@@ -185,6 +189,20 @@ impl DeviceStore {
     pub fn delete(&self) {
         let _ = self.entry.delete_credential();
     }
+
+    /// Undoes a `write` whose vault half then failed.
+    ///
+    /// `previous` is what `read` returned before it. Deleting instead is only
+    /// right when there was nothing: the vault still on disk has the *old*
+    /// device slot, and in mode 1 with no password the entry is its only key.
+    pub fn restore(&self, previous: Option<&DeviceState>) {
+        match previous {
+            Some(state) => {
+                let _ = self.write(state);
+            }
+            None => self.delete(),
+        }
+    }
 }
 
 /// Wall-clock seconds, saturating to 0 rather than panicking on a clock set
@@ -192,6 +210,46 @@ impl DeviceStore {
 /// timestamp onto a server entry after a connect.
 pub(crate) fn now_unix() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// Stands in for `keyring::Entry` in unit tests.
+///
+/// The real one reaches the user's own keyring where there is one and fails
+/// outright on CI where there is not, so modes 1 and 4 could not be tested
+/// either way. Per thread, and therefore per test.
+#[cfg(test)]
+mod memory_entry {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+
+    thread_local! {
+        static ENTRIES: RefCell<HashMap<(String, String), Vec<u8>>> = RefCell::new(HashMap::new());
+    }
+
+    pub struct Entry((String, String));
+
+    impl Entry {
+        pub fn store_status() -> keyring::Result<()> {
+            Ok(())
+        }
+
+        pub fn new(service: &str, user: &str) -> keyring::Result<Self> {
+            Ok(Self((service.to_string(), user.to_string())))
+        }
+
+        pub fn get_secret(&self) -> keyring::Result<Vec<u8>> {
+            ENTRIES.with_borrow(|e| e.get(&self.0).cloned()).ok_or(keyring::Error::NoEntry)
+        }
+
+        pub fn set_secret(&self, secret: &[u8]) -> keyring::Result<()> {
+            ENTRIES.with_borrow_mut(|e| e.insert(self.0.clone(), secret.to_vec()));
+            Ok(())
+        }
+
+        pub fn delete_credential(&self) -> keyring::Result<()> {
+            ENTRIES.with_borrow_mut(|e| e.remove(&self.0)).map(|_| ()).ok_or(keyring::Error::NoEntry)
+        }
+    }
 }
 
 #[cfg(test)]

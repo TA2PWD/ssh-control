@@ -195,7 +195,7 @@ pub fn unlock(app: &mut App, prompt: &mut dyn Prompt) -> Result<()> {
             }
             AppState::Unopenable => {
                 return Err(AppError::Cli(
-                    "this vault's device key is not on this machine, and it has no recovery password".into(),
+                    "this vault's device key is not on this machine, and it has no master password".into(),
                 ));
             }
             AppState::CannotOpen { message, .. } => return Err(AppError::Cli((*message).to_string())),

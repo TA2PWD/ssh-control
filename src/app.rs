@@ -39,7 +39,7 @@ use crate::tui::scripts_list::{ScriptsListAction, ScriptsListState};
 use crate::tui::server_form::{FormMode, FormOutcome, ServerFormData, ServerFormState};
 use crate::tui::session_pane::{self, PaneOutcome, SessionPaneState};
 use crate::tui::settings::{SettingsOutcome, SettingsState};
-use crate::tui::setup::{SetupOutcome, SetupState};
+use crate::tui::setup::{SetupOutcome, SetupState, StoredCredentials};
 use crate::tui::theme::{self, Theme};
 use crate::tui::totp_prompt::{TotpPromptOutcome, TotpPromptState};
 use crate::ssh::{sftp, transfer};
@@ -149,7 +149,7 @@ pub(crate) enum AppState {
     /// `Unopenable` is none of them: that one is permanent and says the vault
     /// cannot be opened on *this machine*, while these clear by closing another
     /// window or installing a newer build. Showing the wrong one sends the user
-    /// looking for a recovery password they do not need.
+    /// looking for a password they do not need.
     CannotOpen { title: &'static str, message: &'static str },
     /// Boxed so the enum isn't sized by its largest variant — the locked
     /// variants are tiny and this one carries the whole decrypted config.
@@ -335,7 +335,7 @@ impl App {
         // plaintext beside the vault, which is exactly the weakness the
         // security modes replace. Convert it before anything else, and make the
         // user set a real password in the process — otherwise the upgraded
-        // vault would have no recovery path at all.
+        // vault would have no way in but the device key.
         if self.store.totp_only_secret_exists() {
             return AppState::Locked(UnlockState::new(UnlockMode::MigrateTotpOnly));
         }
@@ -375,7 +375,7 @@ impl App {
                     unlock.error = Some(strings.err_device_not_enrolled.to_string());
                     AppState::Locked(unlock)
                 } else {
-                    // Mode 1 without a recovery password: nothing on this
+                    // Mode 1 without a password: nothing on this
                     // machine can open the vault, and saying so plainly beats a
                     // password prompt that can never succeed.
                     AppState::Unopenable
@@ -729,7 +729,7 @@ impl App {
             if matches!(mode, AuthMode::PasswordTotp | AuthMode::TotpDaily)
                 && let Some(secret) = totp_secret
             {
-                unlocked.config.totp = Some(TotpConfig { secret_base32: Secret::from(&secret) });
+                unlocked.config.totp = Some(TotpConfig::new(Secret::from(&secret)));
                 self.store.save(&unlocked.config, &unlocked.master_key, &unlocked.slots)?;
             }
             Ok(unlocked)
@@ -737,7 +737,7 @@ impl App {
 
         match result {
             Ok(unlocked) => {
-                // Mode 3's prompt is driven by `config.totp`, but the user just
+                // Mode 3's prompt is driven by `active_totp`, but the user just
                 // proved a live code during enrolment; asking again immediately
                 // would be pure friction.
                 self.state = Self::unlocked_state_skipping_totp(unlocked);
@@ -913,7 +913,9 @@ impl App {
                 let Ok(mut state) = DeviceState::new() else {
                     return;
                 };
-                state.totp_secret = unlocked.config.totp.as_ref().map(|t| t.secret_base32.clone());
+                // Only a secret in use: one merely being kept would turn a
+                // mode 1 vault into a mode 4 one at the next launch.
+                state.totp_secret = unlocked.config.active_totp().map(|t| t.secret_base32.clone());
 
                 // The existing device slot was wrapped under a key this machine
                 // does not have, so it has to be replaced, not reused.
@@ -942,7 +944,7 @@ impl App {
     ///
     /// The old vault is keyed by the base32 secret sitting in plaintext beside
     /// it. That secret becomes the device-bound one, `new_password` becomes the
-    /// recovery slot, and the plaintext file goes away — but only once the
+    /// master password, and the plaintext file goes away — but only once the
     /// replacement has been written and proved to open.
     fn migrate_totp_only(&mut self, new_password: &str) {
         let strings = self.lang.strings();
@@ -965,7 +967,7 @@ impl App {
                 slots.push(keyslot::wrap_device(&state.device_key()?, &unlocked.master_key)?);
             }
 
-            unlocked.config.totp = Some(TotpConfig { secret_base32: Secret::from(&secret) });
+            unlocked.config.totp = Some(TotpConfig::new(Secret::from(&secret)));
             unlocked.slots = slots;
             self.store.save(&unlocked.config, &unlocked.master_key, &unlocked.slots)?;
             Ok(unlocked)
@@ -995,19 +997,19 @@ impl App {
     /// Shared by both unlock paths: goes straight to `MainMenu`, except when
     /// the vault has "Password + TOTP (2FA)" enabled, in which case a second
     /// factor is required before `MainMenu` becomes reachable. TOTP-only mode
-    /// never reaches this branch with `config.totp` set (mutually exclusive
+    /// never reaches this branch with an active `config.totp` (mutually exclusive
     /// with 2FA), so no second prompt is ever stacked on top of another.
     fn enter_unlocked(&mut self, unlocked: Unlocked) {
         self.state = Self::unlocked_state(unlocked);
     }
 
-    /// Goes straight to `MainMenu`, except when the vault carries a TOTP secret
+    /// Goes straight to `MainMenu`, except when the vault's mode uses a code
     /// — then a second factor is required first. Mode 4 reaches this only on
     /// its escalation path, where asking for the code after the password is the
     /// documented behaviour.
     fn unlocked_state(unlocked: Unlocked) -> AppState {
         let Unlocked { config, master_key, slots } = unlocked;
-        let screen = if config.totp.is_some() {
+        let screen = if config.active_totp().is_some() {
             Screen::TotpPrompt(TotpPromptState::new())
         } else {
             Screen::MainMenu(MainMenuState::new())
@@ -1276,8 +1278,16 @@ impl App {
                 self.with_unlocked(|u| {
                     let auto_lock_minutes = u.config.auto_lock_minutes;
                     let connect_mode = u.config.connect_mode;
-                    u.screen =
-                        Screen::Settings(SettingsState::new(lang, current_theme, auth_mode, device::credential_store_available(), auto_lock_minutes, connect_mode));
+                    let stored = Self::stored_credentials(&u.slots, &u.config);
+                    u.screen = Screen::Settings(SettingsState::new(
+                        lang,
+                        current_theme,
+                        auth_mode,
+                        stored,
+                        device::credential_store_available(),
+                        auto_lock_minutes,
+                        connect_mode,
+                    ));
                 });
             }
             NextStep::FormCancel => self.with_unlocked(|u| {
@@ -1564,19 +1574,28 @@ impl App {
 
     /// Computed fresh each time, rather than cached, since it depends on both
     /// on-disk state (`totp_only_secret_exists`) and the decrypted config.
-    /// Derived, never stored: the slot set plus `config.totp` already say
+    /// Derived, never stored: the slot set plus `active_totp` already say
     /// which mode a vault is in, and a separate persisted field could only
     /// disagree with them.
     fn current_auth_mode(&self) -> AuthMode {
         let AppState::Unlocked(u) = &self.state else {
             return AuthMode::Password;
         };
-        match (keyslot::has(&u.slots, SLOT_DEVICE), u.config.totp.is_some()) {
+        match (keyslot::has(&u.slots, SLOT_DEVICE), u.config.active_totp().is_some()) {
             (true, true) => AuthMode::TotpDaily,
             (true, false) => AuthMode::None,
             (false, true) => AuthMode::PasswordTotp,
             (false, false) => AuthMode::Password,
         }
+    }
+
+    /// Which credentials the vault already holds, whether or not its mode asks
+    /// for them — what the mode wizard can skip collecting.
+    ///
+    /// Takes the two halves rather than the `UnlockedState` so it can be called
+    /// while the screen is borrowed.
+    fn stored_credentials(slots: &[Slot], config: &Config) -> StoredCredentials {
+        StoredCredentials { password: keyslot::has(slots, SLOT_PASSWORD), authenticator: config.totp.is_some() }
     }
 
     /// Opens the `~/.ssh/config` picker.
@@ -2011,6 +2030,11 @@ impl App {
     /// only the wrapped copies of that key, plus whatever the new mode needs in
     /// the credential store.
     ///
+    /// `None` for either credential means "the one already stored". Neither is
+    /// ever dropped by a mode that does not use it: the password slot stays and
+    /// the authenticator is switched off rather than removed, so going back
+    /// needs nothing re-entered.
+    ///
     /// Write order matters and is the same rule as everywhere else: the
     /// credential-store entry goes first, because a stray entry is harmless
     /// while a vault whose device slot points at an entry that was never
@@ -2021,6 +2045,25 @@ impl App {
             return;
         };
         let wants_device = matches!(mode, AuthMode::None | AuthMode::TotpDaily);
+        let wants_totp = matches!(mode, AuthMode::PasswordTotp | AuthMode::TotpDaily);
+
+        // Read before anything is written. Modes 1 and 4 each replace the
+        // other's entry, and the vault on disk keeps needing the old one until
+        // the save below succeeds. Failing to read it fails the change here,
+        // while nothing has been touched.
+        let previous_entry = if wants_device {
+            match self.store.device_store().and_then(|d| d.read()) {
+                Ok(entry) => entry,
+                Err(e) => {
+                    if let Screen::Settings(settings) = &mut u.screen {
+                        settings.error = Some(format!("{}{e}", strings.save_error_prefix));
+                    }
+                    return;
+                }
+            }
+        } else {
+            None
+        };
 
         let result = (|| -> Result<(Vec<Slot>, Option<TotpConfig>)> {
             let mut slots = Vec::new();
@@ -2029,20 +2072,32 @@ impl App {
                 slots.push(keyslot::wrap_password(password, KdfParams::RECOVERY, &u.master_key)?);
             } else if let Some(existing) = keyslot::find(&u.slots, SLOT_PASSWORD) {
                 // No new password typed: keep the one already on the vault
-                // rather than silently dropping the user's recovery path.
+                // rather than silently dropping it.
                 slots.push(existing.clone());
             }
 
             // Modes 3 and 4 keep the secret inside the vault as well: mode 3
             // needs it for its second factor, mode 4 for the escalation path on
-            // a machine that has no device entry yet.
-            let totp = match (&totp_secret, mode) {
-                (Some(secret), AuthMode::PasswordTotp | AuthMode::TotpDaily) => {
-                    Some(TotpConfig { secret_base32: Secret::from(secret) })
-                }
-                (None, AuthMode::PasswordTotp | AuthMode::TotpDaily) => u.config.totp.clone(),
-                _ => None,
+            // a machine that has no device entry yet. Modes 1 and 2 keep it
+            // switched off.
+            let mut totp = match &totp_secret {
+                Some(secret) => Some(TotpConfig::new(Secret::from(secret))),
+                None => u.config.totp.clone(),
             };
+            if let Some(totp) = &mut totp {
+                totp.enabled = wants_totp;
+            }
+
+            // The wizard collects whatever is missing, so neither of these can
+            // happen from the screen. They are checked because the result would
+            // be a weaker mode than the one asked for, under its name: mode 4
+            // with no secret in its entry *is* mode 1.
+            if mode != AuthMode::None && slots.is_empty() {
+                return Err(AppError::Crypto("that mode needs a master password".into()));
+            }
+            if wants_totp && totp.is_none() {
+                return Err(AppError::Crypto("that mode needs an authenticator".into()));
+            }
 
             if wants_device {
                 let mut state = DeviceState::new()?;
@@ -2053,9 +2108,6 @@ impl App {
                 slots.push(keyslot::wrap_device(&state.device_key()?, &u.master_key)?);
             }
 
-            if slots.is_empty() {
-                return Err(AppError::Crypto("that mode would leave the vault with no way in".into()));
-            }
             Ok((slots, totp))
         })();
 
@@ -2063,7 +2115,7 @@ impl App {
             Ok(pair) => pair,
             Err(e) => {
                 if wants_device && let Ok(store) = self.store.device_store() {
-                    store.delete();
+                    store.restore(previous_entry.as_ref());
                 }
                 if let Screen::Settings(settings) = &mut u.screen {
                     settings.error = Some(format!("{}{e}", strings.save_error_prefix));
@@ -2088,16 +2140,17 @@ impl App {
                 if let AppState::Unlocked(u) = &mut self.state
                     && let Screen::Settings(settings) = &mut u.screen
                 {
-                    settings.set_auth_mode(auth_mode);
+                    settings.set_auth_mode(auth_mode, Self::stored_credentials(&u.slots, &u.config));
                     settings.info = Some(strings.status_mode_changed.to_string());
                 }
             }
             Err(e) => {
                 // The on-disk vault was never replaced (writes are atomic), so
-                // undoing the in-memory half restores the previous state whole.
+                // undoing the in-memory half and putting the old entry back
+                // restores the previous state whole.
                 u.config.totp = previous_totp;
                 if wants_device && let Ok(store) = self.store.device_store() {
-                    store.delete();
+                    store.restore(previous_entry.as_ref());
                 }
                 if let Screen::Settings(settings) = &mut u.screen {
                     settings.error = Some(format!("{}{e}", strings.save_error_prefix));
@@ -2111,7 +2164,7 @@ impl App {
         let AppState::Unlocked(u) = &mut self.state else {
             return;
         };
-        let Some(totp_config) = &u.config.totp else {
+        let Some(totp_config) = u.config.active_totp() else {
             u.screen = Screen::MainMenu(MainMenuState::new());
             return;
         };

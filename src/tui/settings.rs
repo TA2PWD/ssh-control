@@ -6,7 +6,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{List, ListItem, ListState, Paragraph, Wrap};
 use zeroize::Zeroizing;
 
-use super::setup::{self, SetupOutcome, SetupState};
+use super::setup::{self, SetupOutcome, SetupState, StoredCredentials};
 use super::widgets::{self, mask};
 use crate::config::ConnectMode;
 use crate::i18n::{Lang, Strings};
@@ -92,6 +92,8 @@ pub struct SettingsState {
 
     // Two-Factor tab
     auth_mode: AuthMode,
+    /// What the vault holds, which can be more than `auth_mode` asks for.
+    stored: StoredCredentials,
     /// Whether this machine can back the modes that need an OS credential
     /// store. Captured when the screen opens rather than probed per keystroke.
     credential_store: bool,
@@ -122,8 +124,9 @@ impl SettingsState {
     /// 2FA, switch to/from TOTP-only) so the Overview sub-view immediately
     /// reflects the new mode without requiring the user to close and reopen
     /// Settings.
-    pub fn set_auth_mode(&mut self, auth_mode: AuthMode) {
+    pub fn set_auth_mode(&mut self, auth_mode: AuthMode, stored: StoredCredentials) {
         self.auth_mode = auth_mode;
+        self.stored = stored;
         self.security_setup = None;
     }
 
@@ -131,6 +134,7 @@ impl SettingsState {
         current_lang: Lang,
         current_theme: Theme,
         auth_mode: AuthMode,
+        stored: StoredCredentials,
         credential_store: bool,
         auto_lock_minutes: u32,
         connect_mode: ConnectMode,
@@ -174,6 +178,7 @@ impl SettingsState {
             connect_selected,
 
             auth_mode,
+            stored,
             credential_store,
             security_setup: None,
         }
@@ -383,7 +388,9 @@ impl SettingsState {
         }
 
         if key.code == KeyCode::Enter {
-            self.security_setup = Some(SetupState::new(self.credential_store).embedded());
+            self.error = None;
+            self.info = None;
+            self.security_setup = Some(SetupState::new(self.credential_store).embedded(self.stored));
         }
         SettingsOutcome::None
     }
@@ -565,12 +572,39 @@ impl SettingsState {
             return;
         }
 
-        let lines = vec![
+        let mut lines = vec![
             Line::from(format!("{}: {}", strings.settings_security_current, setup::mode_title(self.auth_mode, strings))),
             Line::from(Span::styled(setup::mode_description(self.auth_mode, strings), Style::default().fg(theme::hint()))),
             Line::from(""),
-            Line::from(Span::styled(strings.settings_action_change_mode, Style::default().add_modifier(Modifier::REVERSED))),
         ];
+
+        // A mode that stops using a credential keeps it, so "off" must not
+        // read as "gone": a stored password still opens the vault.
+        let unused_password = self.stored.password && self.auth_mode == AuthMode::None;
+        let unused_authenticator = self.stored.authenticator && matches!(self.auth_mode, AuthMode::None | AuthMode::Password);
+        for (unused, name) in [
+            (unused_password, strings.settings_tab_password),
+            (unused_authenticator, strings.setup_authenticator_step),
+        ] {
+            if unused {
+                lines.push(Line::from(format!("{name}: {}", strings.settings_security_stored_unused)));
+            }
+        }
+        if unused_password || unused_authenticator {
+            lines.push(Line::from(""));
+        }
+
+        lines.push(Line::from(Span::styled(strings.settings_action_change_mode, Style::default().add_modifier(Modifier::REVERSED))));
+
+        // A change that had nothing to ask is over in one keystroke; without
+        // this neither its success nor its failure showed anywhere.
+        if let Some(err) = &self.error {
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(err.clone(), Style::default().fg(theme::error()))));
+        } else if let Some(info) = &self.info {
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(info.clone(), Style::default().fg(theme::success()))));
+        }
 
         let block = widgets::panel(strings.settings_tab_security);
         frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }).block(block), area);
@@ -594,7 +628,7 @@ mod tests {
     use ratatui::backend::TestBackend;
 
     fn state() -> SettingsState {
-        SettingsState::new(Lang::En, Theme::Dark, AuthMode::Password, false, 15, ConnectMode::FullScreen)
+        SettingsState::new(Lang::En, Theme::Dark, AuthMode::Password, StoredCredentials { password: true, authenticator: false }, false, 15, ConnectMode::FullScreen)
     }
 
     fn press(state: &mut SettingsState, code: KeyCode) -> SettingsOutcome {
@@ -690,6 +724,25 @@ mod tests {
         assert!(border.ends_with('\u{256e}'), "{border:?}");
     }
 
+    /// Switching a factor off keeps it (#46), and the tab has to say so: "off"
+    /// alone would read as "gone" while the password still opens the vault.
+    #[test]
+    fn a_stored_credential_the_mode_does_not_use_is_shown() {
+        let security = |mode, password, authenticator| {
+            let mut s = state();
+            s.set_auth_mode(mode, StoredCredentials { password, authenticator });
+            while s.tab != Tab::Security {
+                press(&mut s, KeyCode::Right);
+            }
+            render(&mut s).matches(EN.settings_security_stored_unused).count()
+        };
+        assert_eq!(security(AuthMode::None, true, true), 2);
+        assert_eq!(security(AuthMode::Password, true, true), 1, "the password is in use there");
+        assert_eq!(security(AuthMode::PasswordTotp, true, true), 0);
+        assert_eq!(security(AuthMode::TotpDaily, true, true), 0);
+        assert_eq!(security(AuthMode::None, false, false), 0);
+    }
+
     /// Every tab has to stay reachable by walking right — a new one inserted
     /// mid-cycle is exactly how that breaks.
     #[test]
@@ -725,7 +778,7 @@ mod tests {
     /// the tab would report the wrong mode to anyone who had changed it.
     #[test]
     fn the_connect_tab_opens_on_the_stored_mode() {
-        let mut s = SettingsState::new(Lang::En, Theme::Dark, AuthMode::Password, false, 15, ConnectMode::Pane);
+        let mut s = SettingsState::new(Lang::En, Theme::Dark, AuthMode::Password, StoredCredentials::default(), false, 15, ConnectMode::Pane);
         for _ in 0..TABS.len() - 1 {
             press(&mut s, KeyCode::Right);
         }

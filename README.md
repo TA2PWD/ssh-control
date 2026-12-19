@@ -13,7 +13,7 @@ so `vim`, `htop`, `tmux` and Ctrl+C behave exactly as they would under plain
 ## Features
 
 - **Encrypted vault** — Argon2id-derived key, AES-256-GCM, authenticated header
-- **Four security modes** — from no prompt at all to a code-only daily unlock with the password as fallback
+- **Four security modes** — from no prompt at all to a code-only daily unlock with the password kept for when it is needed
 - **Two connect modes** — a full-screen PTY passthrough (byte-for-byte, with
   window-resize forwarding) or the session drawn in a pane with the app still on
   screen; `Enter` runs the one you picked in Settings and `t` runs the other.
@@ -215,9 +215,16 @@ one. These two modes are offered only when a credential store is actually
 reachable; on a headless server there usually is none, and the setup screen says
 so rather than quietly downgrading you.
 
-**Mode 1 has no fallback unless you set one.** Setup offers an optional recovery
-password. Skip it and losing the credential-store entry — an OS reinstall, a
-cleared keyring — loses the vault permanently.
+**Mode 1 has no other way in unless you set one.** Setup offers an optional
+master password. Skip it and losing the credential-store entry — an OS
+reinstall, a cleared keyring — loses the vault permanently.
+
+**Changing mode keeps your credentials.** There is one master password and one
+authenticator, and the modes are ways of combining them, so a change asks only
+for what the vault does not hold yet. The other side of that: a factor a mode
+stops using is switched off, not erased. In mode 1 a stored master password
+still opens the vault, and the authenticator secret is still inside it. The
+Security tab lists both as `stored, not asked for in this mode`.
 
 **When mode 4 asks for the password.** When this machine has no credential-store
 entry for the vault, after five wrong codes in a row, when a code is reused, and
@@ -257,8 +264,9 @@ code.
 
 That mode is gone. The first launch after upgrading asks you to set a password,
 then converts the vault to mode 4: the secret moves into the OS credential
-store, the password becomes the fallback, and the plaintext file is deleted —
-only after the replacement has been written and proved to open.
+store, the password is kept for when a code is not enough, and the plaintext
+file is deleted — only after the replacement has been written and proved to
+open.
 
 ## Development
 
