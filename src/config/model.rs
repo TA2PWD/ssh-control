@@ -24,9 +24,14 @@ pub struct Config {
     pub schema_version: u32,
     #[serde(default)]
     pub servers: Vec<ServerEntry>,
-    /// Present only in "Password + TOTP (2FA)" mode. Rides inside this
+    /// The enrolled authenticator, if there is one. Rides inside this
     /// already-AES-GCM-encrypted blob, so no extra crypto layer is needed —
     /// the master password protects it exactly like everything else here.
+    ///
+    /// Being stored is not the same as being asked for: modes 1 and 2 keep a
+    /// secret they do not use, so that switching back needs no new enrolment.
+    /// Anything deciding whether to ask for a code goes through `active_totp`,
+    /// never through `is_some()` here.
     #[serde(default)]
     pub totp: Option<TotpConfig>,
     /// Minutes of no key input before `App` drops back to the locked state.
@@ -108,12 +113,40 @@ pub struct TotpConfig {
     /// TOTP-daily mode this is what the vault's device slot is gated on, and a
     /// copy of it also lives in the OS credential store.
     pub secret_base32: Secret,
+    /// Whether the vault's mode asks for a code. `false` is a secret kept for
+    /// later. Defaults to **true**: a vault written before this field existed
+    /// stored a secret only when it was in use, so reading it back as off would
+    /// silently drop the second factor.
+    ///
+    /// Additive, so no `schema_version` bump. An older binary ignores the field
+    /// and asks for a code it need not have — the strict way to be wrong.
+    #[serde(default = "default_totp_enabled")]
+    pub enabled: bool,
+}
+
+impl TotpConfig {
+    /// A freshly enrolled, in-use authenticator.
+    pub fn new(secret_base32: Secret) -> Self {
+        Self { secret_base32, enabled: true }
+    }
 }
 
 impl std::fmt::Debug for TotpConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("TotpConfig").field("secret_base32", &"<redacted>").finish()
+        f.debug_struct("TotpConfig").field("secret_base32", &"<redacted>").field("enabled", &self.enabled).finish()
     }
+}
+
+impl Config {
+    /// The authenticator this vault's mode actually asks for. `None` both when
+    /// nothing is enrolled and when a secret is only being kept.
+    pub fn active_totp(&self) -> Option<&TotpConfig> {
+        self.totp.as_ref().filter(|t| t.enabled)
+    }
+}
+
+fn default_totp_enabled() -> bool {
+    true
 }
 
 fn default_schema_version() -> u32 {
@@ -456,6 +489,20 @@ mod tests {
             panic!("expected password auth");
         };
         assert_eq!(password.as_str(), "hunter2");
+    }
+
+    /// A vault from before `enabled` stored a secret only when it was in use.
+    /// Reading it back as off would silently drop the second factor.
+    #[test]
+    fn an_authenticator_stored_without_the_flag_is_in_use() {
+        let legacy = LEGACY_CONFIG_JSON.replace(r#""totp": null"#, r#""totp": { "secret_base32": "JBSWY3DPEHPK3PXP" }"#);
+        let mut config: Config = serde_json::from_str(&legacy).expect("an existing vault must still deserialize");
+        assert!(config.active_totp().is_some());
+
+        config.totp.as_mut().expect("just read").enabled = false;
+        assert!(config.active_totp().is_none(), "kept, but not asked for");
+        let kept: Config = serde_json::from_str(&serde_json::to_string(&config).unwrap()).unwrap();
+        assert!(!kept.totp.expect("still stored").enabled, "and off survives a save");
     }
 
     #[test]

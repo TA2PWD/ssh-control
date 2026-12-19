@@ -1,5 +1,6 @@
 pub mod chrome;
 pub mod confirm;
+pub mod emulator;
 pub mod file_browser;
 pub mod forward_form;
 pub mod forwards_list;

@@ -3,8 +3,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crossterm::cursor::MoveTo;
+use crossterm::event::{
+    self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
+    PushKeyboardEnhancementFlags,
+};
 use crossterm::execute;
-use crossterm::terminal::{Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen};
+use crossterm::terminal::{Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen, supports_keyboard_enhancement};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use tokio::signal::unix::{SignalKind, signal};
@@ -19,21 +23,74 @@ pub type Tui = Terminal<CrosstermBackend<Stdout>>;
 /// sessions, since toggling raw mode on/off around each session would be a race.
 pub struct TerminalGuard {
     pub terminal: Tui,
+    undo: Arc<Undo>,
+    /// Whether the terminal answered that it can report keys unambiguously.
+    can_enhance_keys: bool,
+}
+
+/// What a teardown has to put back.
+///
+/// Shared rather than fields of the guard because `Drop` is not the only
+/// teardown: the fatal-signal handler and the panic hook read the same
+/// answers, while the guard is still alive.
+#[derive(Default)]
+struct Undo {
     /// Set the first time `suspend` hands the primary buffer over, and never
     /// cleared. It answers "does the primary screen still hold a remote
     /// session's tail?", which is the only reason `Drop` clears it — a run that
     /// never connected must leave the user's own shell exactly where it was.
-    ///
-    /// Shared rather than a plain `bool` because `Drop` is not the only
-    /// teardown any more: the fatal-signal handler reads the same answer, and
-    /// it runs on another task while this guard is still alive.
-    primary_dirty: Arc<AtomicBool>,
+    primary_dirty: AtomicBool,
+    /// Whether the keyboard flags are pushed right now.
+    keys_enhanced: AtomicBool,
+}
+
+impl Undo {
+    /// Pops the keyboard flags if they are pushed. Must come before the
+    /// alternate screen is left: each screen has a stack of its own.
+    fn plain_keys(&self) -> io::Result<()> {
+        if self.keys_enhanced.swap(false, Ordering::SeqCst) {
+            execute!(io::stdout(), PopKeyboardEnhancementFlags)?;
+        }
+        Ok(())
+    }
 }
 
 impl TerminalGuard {
     pub fn init() -> Result<Self> {
         let terminal = ratatui::try_init()?;
-        Ok(Self { terminal, primary_dirty: Arc::new(AtomicBool::new(false)) })
+        let undo = Arc::new(Undo::default());
+        // In front of the hook `try_init` has just installed, which leaves the
+        // alternate screen and then prints the panic.
+        let hook = std::panic::take_hook();
+        let on_panic = Arc::clone(&undo);
+        std::panic::set_hook(Box::new(move |info| {
+            let _ = on_panic.plain_keys();
+            hook(info);
+        }));
+        let can_enhance_keys = supports_keyboard_enhancement().unwrap_or(false);
+        let guard = Self { terminal, undo, can_enhance_keys };
+        guard.enhance_keys()?;
+        Ok(guard)
+    }
+
+    /// Asks the terminal to tell `Ctrl+Enter` from `Enter` (#38), where it can.
+    ///
+    /// Only the disambiguating flag of the kitty protocol: key releases are a
+    /// separate one, and nothing here has a use for them.
+    pub fn enhance_keys(&self) -> Result<()> {
+        if self.can_enhance_keys {
+            // Noted first, so that a signal between the two lines pops once
+            // too often, which is harmless, rather than not at all.
+            self.undo.keys_enhanced.store(true, Ordering::SeqCst);
+            execute!(io::stdout(), PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES))?;
+        }
+        Ok(())
+    }
+
+    /// Back to the keys every terminal sends, for as long as a remote shell is
+    /// the one reading them.
+    pub fn plain_keys(&self) -> Result<()> {
+        self.undo.plain_keys().map_err(AppError::Io)
     }
 
     /// Routes `SIGTERM` and `SIGHUP` into the same teardown `Drop` performs,
@@ -46,15 +103,15 @@ impl TerminalGuard {
     /// tty and outlive the process that set them, so nothing else cleans this
     /// up.
     ///
-    /// The panic path is untouched and must stay that way: `ratatui::try_init`
-    /// installs a hook that restores before the previous hook prints.
+    /// The panic path is separate: the hooks installed by `init` restore the
+    /// terminal before the message is printed.
     ///
     /// Must be called from inside the runtime — registration goes through
     /// tokio's signal driver.
     pub fn restore_on_fatal_signal(&self) -> Result<()> {
         let mut term = signal(SignalKind::terminate()).map_err(AppError::Io)?;
         let mut hup = signal(SignalKind::hangup()).map_err(AppError::Io)?;
-        let primary_dirty = Arc::clone(&self.primary_dirty);
+        let undo = Arc::clone(&self.undo);
         tokio::spawn(async move {
             let signum = tokio::select! {
                 _ = term.recv() => libc::SIGTERM,
@@ -63,7 +120,7 @@ impl TerminalGuard {
             // Deliberately the same restore a suspended terminal gets: the
             // child owns the screen during a PTY session, but raw mode is this
             // process's doing and dies with it either way.
-            restore(&primary_dirty);
+            restore(&undo);
             // SAFETY: `signal` and `raise` are the two calls this needs and
             // both are async-signal-safe. Putting the default disposition back
             // is what makes the re-raise fatal rather than a second trip
@@ -86,8 +143,9 @@ impl TerminalGuard {
     /// the terminal's scrollback is deliberately left alone (`Purge` would
     /// throw away history the app never owned).
     pub fn suspend(&mut self) -> Result<()> {
+        self.plain_keys()?;
         execute!(io::stdout(), LeaveAlternateScreen, Clear(ClearType::All), MoveTo(0, 0))?;
-        self.primary_dirty.store(true, Ordering::SeqCst);
+        self.undo.primary_dirty.store(true, Ordering::SeqCst);
         Ok(())
     }
 
@@ -96,6 +154,7 @@ impl TerminalGuard {
     /// primary screen buffer.
     pub fn resume(&mut self) -> Result<()> {
         execute!(io::stdout(), EnterAlternateScreen)?;
+        self.enhance_keys()?;
         self.terminal.clear()?;
         Ok(())
     }
@@ -121,7 +180,7 @@ impl Drop for TerminalGuard {
             ratatui::restore();
             return;
         }
-        restore(&self.primary_dirty);
+        restore(&self.undo);
     }
 }
 
@@ -134,9 +193,88 @@ impl Drop for TerminalGuard {
 /// is what leaves the alternate screen, so clearing before it would wipe the
 /// alternate buffer and leave the primary one untouched, the exact opposite of
 /// the fix.
-fn restore(primary_dirty: &AtomicBool) {
+fn restore(undo: &Undo) {
+    let _ = undo.plain_keys();
     ratatui::restore();
-    if primary_dirty.load(Ordering::SeqCst) {
+    if undo.primary_dirty.load(Ordering::SeqCst) {
         let _ = execute!(io::stdout(), Clear(ClearType::All), MoveTo(0, 0));
+    }
+}
+
+/// Waits for the next terminal event and returns it if it is a key press.
+///
+/// The only reader of events in the crate, so that no screen has to remember
+/// that a terminal may report releases as well.
+pub fn read_key() -> Result<Option<KeyEvent>> {
+    Ok(match event::read().map_err(AppError::Io)? {
+        Event::Key(key) if key.kind == KeyEventKind::Press => Some(familiar(key)),
+        _ => None,
+    })
+}
+
+/// Undoes what `enhance_keys` changes about keys that worked without it.
+///
+/// `Ctrl+[`, `Ctrl+I` and `Ctrl+M` have always been `Esc`, `Tab` and `Enter`.
+/// And a terminal used to turn `Ctrl` with a Cyrillic letter into the control
+/// code of the key it is on; now it names the letter, which would make
+/// `Ctrl+S` type `ы` into a form instead of saving it. Russian is the one
+/// language of the app that is not written on a Latin layout.
+fn familiar(mut key: KeyEvent) -> KeyEvent {
+    const CYRILLIC: &str = "йцукенгшщзхъфывапролджэячсмитьбю";
+    const LATIN: &str = "qwertyuiop[]asdfghjkl;'zxcvbnm,.";
+
+    if let KeyCode::Char(c) = key.code
+        && key.modifiers.contains(KeyModifiers::CONTROL)
+    {
+        let on_key = CYRILLIC.chars().zip(LATIN.chars()).find(|(cyrillic, _)| *cyrillic == c);
+        let c = on_key.map_or(c, |(_, latin)| latin);
+        key.code = match c {
+            '[' => KeyCode::Esc,
+            'i' => KeyCode::Tab,
+            'm' => KeyCode::Enter,
+            c => KeyCode::Char(c),
+        };
+        if !matches!(key.code, KeyCode::Char(_)) {
+            key.modifiers.remove(KeyModifiers::CONTROL);
+        }
+    }
+    key
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ctrl(c: char) -> (KeyCode, KeyModifiers) {
+        let key = familiar(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL));
+        (key.code, key.modifiers)
+    }
+
+    #[test]
+    fn the_control_codes_that_are_keys_stay_those_keys() {
+        assert_eq!(ctrl('['), (KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(ctrl('i'), (KeyCode::Tab, KeyModifiers::NONE));
+        // Not a `Ctrl+Enter`, which would save a form.
+        assert_eq!(ctrl('m'), (KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(ctrl('s'), (KeyCode::Char('s'), KeyModifiers::CONTROL));
+    }
+
+    #[test]
+    fn a_shortcut_works_on_a_russian_layout() {
+        assert_eq!(ctrl('ы'), (KeyCode::Char('s'), KeyModifiers::CONTROL));
+        assert_eq!(ctrl('с'), (KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert_eq!(ctrl('ь'), (KeyCode::Enter, KeyModifiers::NONE));
+    }
+
+    /// Text is text, and the key this was all for arrives as it is.
+    #[test]
+    fn nothing_else_is_touched() {
+        for key in [
+            KeyEvent::new(KeyCode::Char('ы'), KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL),
+        ] {
+            assert_eq!(familiar(key), key);
+        }
     }
 }

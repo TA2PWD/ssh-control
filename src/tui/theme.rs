@@ -1,5 +1,6 @@
 use std::sync::atomic::{AtomicU8, Ordering};
 
+use alacritty_terminal::vte::ansi::{Color as RemoteColor, NamedColor};
 use ratatui::style::{Color, Modifier, Style};
 
 /// The only place in the crate that names a `Color`.
@@ -230,6 +231,21 @@ fn active() -> &'static Palette {
     }
 }
 
+/// A colour the *remote* asked for in the session pane, passed through.
+///
+/// Not a role and not part of any preset: a terminal emulator shows what it was
+/// sent. It is here only because this is the one module that names a `Color`.
+/// The sixteen named ones go out by index, so they are the user's own terminal
+/// palette, and "default" stays the terminal's default.
+pub fn remote(color: RemoteColor) -> Color {
+    match color {
+        RemoteColor::Spec(rgb) => Color::Rgb(rgb.r, rgb.g, rgb.b),
+        RemoteColor::Indexed(index) => Color::Indexed(index),
+        RemoteColor::Named(named) if named as usize <= NamedColor::BrightWhite as usize => Color::Indexed(named as u8),
+        RemoteColor::Named(_) => Color::Reset,
+    }
+}
+
 pub fn hint() -> Color {
     active().hint
 }
@@ -372,6 +388,17 @@ mod tests {
             assert_eq!(Theme::from_code(theme.code()), Some(theme));
         }
         assert_eq!(Theme::from_code("magenta-on-magenta"), None);
+    }
+
+    #[test]
+    fn the_remote_gets_the_colours_it_asked_for() {
+        use alacritty_terminal::vte::ansi::Rgb;
+        assert_eq!(remote(RemoteColor::Named(NamedColor::Foreground)), Color::Reset);
+        assert_eq!(remote(RemoteColor::Named(NamedColor::Background)), Color::Reset);
+        assert_eq!(remote(RemoteColor::Named(NamedColor::Red)), Color::Indexed(1));
+        assert_eq!(remote(RemoteColor::Named(NamedColor::BrightWhite)), Color::Indexed(15));
+        assert_eq!(remote(RemoteColor::Indexed(208)), Color::Indexed(208));
+        assert_eq!(remote(RemoteColor::Spec(Rgb { r: 1, g: 2, b: 3 })), Color::Rgb(1, 2, 3));
     }
 
     #[test]

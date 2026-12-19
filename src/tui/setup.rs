@@ -3,7 +3,9 @@
 //!
 //! Every mode ends in the same place — a master key wrapped by some set of
 //! slots — so this screen's only job is collecting the inputs those slots need:
-//! a password, a TOTP secret, or neither.
+//! a password, a TOTP secret, or neither. Changing mode later collects only what
+//! the vault does not already hold: there is one master password and one
+//! authenticator, and the modes are ways of combining them.
 
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::Frame;
@@ -30,18 +32,28 @@ const MODES: [AuthMode; 4] = [AuthMode::None, AuthMode::Password, AuthMode::Pass
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Step {
     ChooseMode,
-    /// Mode 1 only: a recovery password is optional there, so it is offered
-    /// rather than demanded — but skipping it means a lost credential-store
-    /// entry loses the vault, which the prompt says outright.
-    OfferRecovery,
+    /// Mode 1 only: the password is optional there, so it is offered rather
+    /// than demanded — but skipping it means a lost credential-store entry
+    /// loses the vault, which the prompt says outright.
+    OfferPassword,
     Password,
     TotpEnroll,
+}
+
+/// What a vault already holds, used by its current mode or not.
+///
+/// Nothing on first run; the wizard then asks for everything the mode needs.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct StoredCredentials {
+    pub password: bool,
+    pub authenticator: bool,
 }
 
 pub enum SetupOutcome {
     None,
     Quit,
-    /// Everything the caller needs to build the slot set.
+    /// Everything the caller needs to build the slot set. A `None` the mode
+    /// needs means the vault already holds it.
     Create {
         mode: AuthMode,
         password: Option<Zeroizing<String>>,
@@ -60,6 +72,7 @@ pub struct SetupState {
     /// brand block: inside Settings the header already names the app, and a
     /// second copy of it would push the mode list down for nothing.
     embedded: bool,
+    stored: StoredCredentials,
     selected: usize,
     mode: AuthMode,
     /// Wiping buffers, like every other credential form (`unlock.rs`,
@@ -69,7 +82,7 @@ pub struct SetupState {
     password: Zeroizing<String>,
     confirm: Zeroizing<String>,
     focus_confirm: bool,
-    want_recovery: bool,
+    want_password: bool,
     /// The enrolled TOTP secret. A credential, not a display string: in
     /// `TotpDaily` this is what the device slot is gated on.
     pending_secret: Zeroizing<String>,
@@ -84,23 +97,41 @@ impl SetupState {
             step: Step::ChooseMode,
             credential_store,
             embedded: false,
+            stored: StoredCredentials::default(),
             // Land on "password only": the safe default that works everywhere.
             selected: 1,
             mode: AuthMode::Password,
             password: Zeroizing::new(String::new()),
             confirm: Zeroizing::new(String::new()),
             focus_confirm: false,
-            want_recovery: true,
+            want_password: true,
             pending_secret: Zeroizing::new(String::new()),
             code: String::new(),
             error: None,
         }
     }
 
-    /// Marks this wizard as the one embedded in the Settings pane.
-    pub fn embedded(mut self) -> Self {
+    /// Marks this wizard as the one embedded in the Settings pane, over a vault
+    /// that already holds `stored`.
+    pub fn embedded(mut self, stored: StoredCredentials) -> Self {
         self.embedded = true;
+        self.stored = stored;
         self
+    }
+
+    /// The enrolment step on its own, for replacing the authenticator of a vault
+    /// in `mode`. Ends in `Create` with a secret and no password.
+    pub fn enrol_authenticator(mode: AuthMode) -> Self {
+        let mut state = Self::new(true).embedded(StoredCredentials { password: true, authenticator: false });
+        state.mode = mode;
+        state.start_enrolment();
+        state
+    }
+
+    fn start_enrolment(&mut self) {
+        self.pending_secret = totp::generate_secret_base32();
+        self.code.clear();
+        self.step = Step::TotpEnroll;
     }
 
     /// The block a step draws itself in: a pane inside Settings, a modal on
@@ -153,7 +184,7 @@ impl SetupState {
         }
         match self.step {
             Step::ChooseMode => self.handle_choose_mode(key, strings),
-            Step::OfferRecovery => self.handle_offer_recovery(key),
+            Step::OfferPassword => self.handle_offer_password(key),
             Step::Password => self.handle_password(key, strings),
             Step::TotpEnroll => self.handle_totp_enroll(key, strings),
         }
@@ -179,30 +210,25 @@ impl SetupState {
     }
 
     fn advance_from_mode(&mut self) -> SetupOutcome {
-        match self.mode {
-            AuthMode::None => {
-                self.step = Step::OfferRecovery;
-                SetupOutcome::None
-            }
-            _ => {
-                self.step = Step::Password;
-                SetupOutcome::None
-            }
+        if self.stored.password {
+            return self.advance_from_password();
         }
+        self.step = if self.mode == AuthMode::None { Step::OfferPassword } else { Step::Password };
+        SetupOutcome::None
     }
 
-    fn handle_offer_recovery(&mut self, key: KeyEvent) -> SetupOutcome {
+    fn handle_offer_password(&mut self, key: KeyEvent) -> SetupOutcome {
         match key.code {
-            KeyCode::Left | KeyCode::Right | KeyCode::Up | KeyCode::Down => self.want_recovery = !self.want_recovery,
+            KeyCode::Left | KeyCode::Right | KeyCode::Up | KeyCode::Down => self.want_password = !self.want_password,
             KeyCode::Char('y') | KeyCode::Char('Y') => {
-                self.want_recovery = true;
+                self.want_password = true;
                 self.step = Step::Password;
             }
             KeyCode::Char('n') | KeyCode::Char('N') => {
                 return SetupOutcome::Create { mode: AuthMode::None, password: None, totp_secret: None };
             }
             KeyCode::Enter => {
-                if self.want_recovery {
+                if self.want_password {
                     self.step = Step::Password;
                 } else {
                     return SetupOutcome::Create { mode: AuthMode::None, password: None, totp_secret: None };
@@ -253,10 +279,8 @@ impl SetupState {
 
     fn advance_from_password(&mut self) -> SetupOutcome {
         match self.mode {
-            AuthMode::PasswordTotp | AuthMode::TotpDaily => {
-                self.pending_secret = totp::generate_secret_base32();
-                self.code.clear();
-                self.step = Step::TotpEnroll;
+            AuthMode::PasswordTotp | AuthMode::TotpDaily if !self.stored.authenticator => {
+                self.start_enrolment();
                 SetupOutcome::None
             }
             _ => self.finish(),
@@ -292,11 +316,12 @@ impl SetupState {
             // `mem::replace`, not `mem::take`: `Zeroizing` has no `Default`.
             Some(std::mem::replace(&mut self.password, Zeroizing::new(String::new())))
         };
-        let totp_secret = match self.mode {
-            AuthMode::PasswordTotp | AuthMode::TotpDaily => {
-                Some(std::mem::replace(&mut self.pending_secret, Zeroizing::new(String::new())))
-            }
-            _ => None,
+        // Empty unless the enrolment step ran, so "nothing new" and "this mode
+        // has no code" both come out as `None`.
+        let totp_secret = if self.pending_secret.is_empty() {
+            None
+        } else {
+            Some(std::mem::replace(&mut self.pending_secret, Zeroizing::new(String::new())))
         };
         self.confirm.clear();
         SetupOutcome::Create { mode: self.mode, password, totp_secret }
@@ -310,7 +335,7 @@ impl SetupState {
         let area = if self.embedded { area } else { chrome::locked_body(frame, area, &self.header(strings), None, strings) };
         match self.step {
             Step::ChooseMode => self.render_choose_mode(frame, area, strings),
-            Step::OfferRecovery => self.render_offer_recovery(frame, area, strings),
+            Step::OfferPassword => self.render_offer_password(frame, area, strings),
             Step::Password => self.render_password(frame, area, strings),
             Step::TotpEnroll => self.render_totp_enroll(frame, area, strings),
         }
@@ -319,13 +344,12 @@ impl SetupState {
     /// What the header says on this step.
     ///
     /// The step's name rather than a count: how many steps there are depends
-    /// on the mode and, for mode 1, on whether the user takes a recovery
-    /// password — so "step 2 of 3" could only be told once it was over.
+    /// on the mode and, for mode 1, on whether the user takes a password
+    /// — so "step 2 of 3" could only be told once it was over.
     fn header(&self, strings: &Strings) -> String {
         let step = match self.step {
             Step::ChooseMode => return strings.setup_title.to_string(),
-            Step::OfferRecovery => strings.setup_recovery_title,
-            Step::Password if self.mode == AuthMode::None => strings.setup_recovery_password_label,
+            Step::OfferPassword => strings.setup_password_offer_title,
             Step::Password => strings.setup_password_label,
             Step::TotpEnroll => strings.setup_authenticator_step,
         };
@@ -441,20 +465,20 @@ impl SetupState {
         frame.render_widget(Paragraph::new(footer).wrap(Wrap { trim: false }), rows[2]);
     }
 
-    fn render_offer_recovery(&self, frame: &mut Frame, area: Rect, strings: &Strings) {
+    fn render_offer_password(&self, frame: &mut Frame, area: Rect, strings: &Strings) {
         let lines = vec![
-            Line::from(Span::styled(strings.setup_recovery_warning, Style::default().fg(theme::warning()).add_modifier(Modifier::BOLD))),
+            Line::from(Span::styled(strings.setup_password_offer_warning, Style::default().fg(theme::warning()).add_modifier(Modifier::BOLD))),
             Line::from(""),
-            Line::from(strings.setup_recovery_question),
+            Line::from(strings.setup_password_offer_question),
             Line::from(""),
-            Line::from(Span::styled(strings.setup_recovery_hint, Style::default().fg(theme::hint()))),
+            Line::from(Span::styled(strings.setup_password_offer_hint, Style::default().fg(theme::hint()))),
         ];
         let focus_row = lines.len() - 1;
-        self.render_step(frame, area, 70, strings.setup_recovery_title, lines, focus_row, strings);
+        self.render_step(frame, area, 70, strings.setup_password_offer_title, lines, focus_row, strings);
     }
 
     fn render_password(&self, frame: &mut Frame, area: Rect, strings: &Strings) {
-        let label = if self.mode == AuthMode::None { strings.setup_recovery_password_label } else { strings.setup_password_label };
+        let label = strings.setup_password_label;
         let cursor = |focused: bool| if focused { "_" } else { "" };
 
         let mut lines = vec![
@@ -524,7 +548,7 @@ pub fn mode_description(mode: AuthMode, strings: &Strings) -> &'static str {
 }
 
 /// The dead end: a mode-1 vault carried to a machine that has no device key for
-/// it and no recovery password to fall back on. Says so plainly instead of
+/// it and no password that could open it instead. Says so plainly instead of
 /// offering a prompt that could never succeed.
 pub fn render_unopenable(frame: &mut Frame, area: Rect, strings: &Strings) {
     let lines = vec![
@@ -542,6 +566,15 @@ pub fn render_cannot_open(frame: &mut Frame, area: Rect, title: &str, message: &
     let lines = vec![Line::from(Span::styled(message.to_string(), Style::default().fg(theme::warning())))];
     let body = chrome::locked_body(frame, area, title, None, strings);
     widgets::render_panel(frame, body, 70, title, lines, 0, strings.terminal_too_small);
+}
+
+#[cfg(test)]
+impl SetupState {
+    /// The secret on the enrolment screen, for tests outside this module that
+    /// have to type a live code for it.
+    pub(crate) fn pending_secret(&self) -> &str {
+        &self.pending_secret
+    }
 }
 
 #[cfg(test)]
@@ -567,15 +600,19 @@ mod tests {
     fn choose(mode: AuthMode) -> SetupState {
         // A credential store is claimed so all four modes are selectable.
         let mut state = SetupState::new(true);
+        pick(&mut state, mode);
+        state
+    }
+
+    fn pick(state: &mut SetupState, mode: AuthMode) -> SetupOutcome {
         let target = MODES.iter().position(|m| *m == mode).expect("mode is offered");
         while state.selected < target {
-            press(&mut state, KeyCode::Down);
+            press(state, KeyCode::Down);
         }
         while state.selected > target {
-            press(&mut state, KeyCode::Up);
+            press(state, KeyCode::Up);
         }
-        press(&mut state, KeyCode::Enter);
-        state
+        press(state, KeyCode::Enter)
     }
 
     /// Types the password into both fields and confirms.
@@ -654,6 +691,37 @@ mod tests {
         assert!(state.pending_secret.is_empty());
     }
 
+    /// Changing mode asks only for what the vault does not hold (#46). It used
+    /// to walk the first-run steps whatever was already there, so a vault with
+    /// a password and an authenticator was asked to invent both again.
+    #[test]
+    fn a_mode_change_collects_only_what_is_missing() {
+        let run = |mode, password, authenticator| {
+            let mut state = SetupState::new(true).embedded(StoredCredentials { password, authenticator });
+            let outcome = pick(&mut state, mode);
+            (outcome, state.step)
+        };
+
+        // Both stored: every mode is a rearrangement, and asks nothing.
+        for mode in MODES {
+            let (outcome, _) = run(mode, true, true);
+            let SetupOutcome::Create { mode: chosen, password, totp_secret } = outcome else {
+                panic!("{mode:?} should have nothing left to ask");
+            };
+            assert_eq!(chosen, mode);
+            assert!(password.is_none() && totp_secret.is_none(), "{mode:?}: the stored ones are kept, not replaced");
+        }
+
+        // A password only: the code modes enrol, the others ask nothing.
+        assert_eq!(run(AuthMode::TotpDaily, true, false).1, Step::TotpEnroll);
+        assert_eq!(run(AuthMode::PasswordTotp, true, false).1, Step::TotpEnroll);
+        assert!(matches!(run(AuthMode::None, true, false).0, SetupOutcome::Create { .. }));
+
+        // No password at all is still asked for one when the mode needs it.
+        assert_eq!(run(AuthMode::Password, false, false).1, Step::Password);
+        assert_eq!(run(AuthMode::None, false, false).1, Step::OfferPassword);
+    }
+
     /// The enrolment screen is the one place the secret is deliberately on
     /// screen, and both of its render paths had to change shape when the buffer
     /// became `Zeroizing` — `otpauth_url` lost its `Default`, and the secret
@@ -681,7 +749,7 @@ mod tests {
     /// The two dead-end screens must not be confusable: one says the vault
     /// cannot be opened on this machine at all, the other that it is open in
     /// another window right now. Showing the wrong one sends the user hunting
-    /// for a recovery password they do not need.
+    /// for a password they do not need.
     #[test]
     fn the_two_dead_end_screens_say_different_things() {
         use ratatui::Terminal;
@@ -705,9 +773,9 @@ mod tests {
             terminal.backend().buffer().content().iter().map(|c| c.symbol()).collect::<String>()
         };
 
-        assert!(unopenable.contains("recovery"), "the permanent one explains the missing fallback");
+        assert!(unopenable.contains("password"), "the permanent one explains what is missing");
         assert!(in_use.contains("Close"), "the transient one says what to do about it");
-        assert!(!in_use.contains("recovery"), "a contended vault is not a missing-credential problem");
+        assert!(!in_use.contains("password"), "a contended vault is not a missing-credential problem");
     }
 
     fn draw(state: &mut SetupState, width: u16, height: u16) -> String {
@@ -777,13 +845,12 @@ mod tests {
         assert_eq!(state.step, Step::TotpEnroll);
         assert!(header(&mut state).contains(&step(EN.setup_authenticator_step)));
 
-        // Mode 1 asks about a recovery password first, and the password it
-        // then sets is that one.
+        // Mode 1 asks whether to set the password first.
         let mut state = choose(AuthMode::None);
-        assert!(header(&mut state).contains(&step(EN.setup_recovery_title)));
+        assert!(header(&mut state).contains(&step(EN.setup_password_offer_title)));
         press(&mut state, KeyCode::Char('y'));
         assert_eq!(state.step, Step::Password);
-        assert!(header(&mut state).contains(&step(EN.setup_recovery_password_label)));
+        assert!(header(&mut state).contains(&step(EN.setup_password_label)));
     }
 
     /// Inside Settings the chooser is the content of the tab the user is
@@ -793,7 +860,7 @@ mod tests {
     #[test]
     fn the_embedded_chooser_fills_the_pane_it_was_given() {
         let width = 100u16;
-        let rows = draw_rows(&mut SetupState::new(true).embedded(), width, 30);
+        let rows = draw_rows(&mut SetupState::new(true).embedded(StoredCredentials::default()), width, 30);
         let border = rows.iter().find(|r| r.contains('\u{256d}')).expect("the chooser's top border");
         assert!(border.starts_with('\u{256d}'), "the pane starts at the left edge: {border:?}");
         assert!(border.ends_with('\u{256e}'), "and ends at the right one: {border:?}");
@@ -815,7 +882,7 @@ mod tests {
     fn every_security_mode_survives_being_embedded() {
         for (width, height) in [(100, 24), (76, 20), (56, 16)] {
             for (index, mode) in MODES.iter().enumerate() {
-                let mut state = SetupState::new(true).embedded();
+                let mut state = SetupState::new(true).embedded(StoredCredentials::default());
                 while state.selected < index {
                     press(&mut state, KeyCode::Down);
                 }

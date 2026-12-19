@@ -7,14 +7,14 @@
 //! of it instead, so the two modes are different things and both are kept —
 //! this one is for the small operations that are not worth losing the app for.
 //!
-//! Everything here is synchronous: a `vt100::Parser`, the key-prefix state
+//! Everything here is synchronous: an `Emulator`, the key-prefix state
 //! machine, and the rendering. Nothing awaits and nothing touches russh, the
 //! same layering `ssh::sftp::wire` has under `ssh::sftp::client` — the channel
 //! and the select loop live in `App::pane_connect_flow`.
 //!
-//! **The pane's interior is not themed, and cannot be.** `tui-term` sets every
-//! cell, blanks included, to the colours the remote asked for, with a default
-//! cell coming out as the terminal's own default. That is correct: a terminal
+//! **The pane's interior is not themed, and cannot be.** `Emulator::render` sets
+//! every cell, blanks included, to the colours the remote asked for, with a
+//! default cell coming out as the terminal's own default. That is correct: a terminal
 //! emulator's job is to show what the remote sent, and repainting `htop` in
 //! the app's palette would be the bug. The border, the title and the footer
 //! are the app's, so the pane still reads as part of it.
@@ -26,20 +26,19 @@ use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::text::Line;
-use tui_term::vt100;
-use tui_term::widget::{Cursor, PseudoTerminal};
+use ratatui::widgets::Clear;
 
 use crate::config::SystemInfo;
 use crate::i18n::Strings;
 use crate::ssh::sysinfo::Usage;
+use crate::tui::emulator::{Emulator, Scroll};
 use crate::tui::{theme, vt_input, widgets};
 
-/// Rows the parser keeps above the visible screen.
+/// Rows the emulator keeps above the visible screen.
 ///
-/// Retained from the first version even though nothing can scroll back to
-/// them yet: the forward report and the `run_on_connect` output are fed in
-/// ahead of the shell, and a long script would otherwise push its own start
-/// somewhere unreachable. In the full-screen mode that text survives in the
+/// The forward report and the `run_on_connect` output are fed in ahead of the
+/// shell, and a long script pushes its own start off the top before the first
+/// prompt. `Ctrl+B [` is the way back to it (#56). In the full-screen mode that text survives in the
 /// terminal's own scrollback, which is why `TerminalGuard`'s `Drop` clears
 /// with `ClearType::All` and never `Purge`.
 const SCROLLBACK: usize = 1000;
@@ -76,10 +75,62 @@ enum Prefix {
     EscHeld(Instant),
 }
 
+/// Which hint the pane's footer is showing.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Footer {
+    /// Before the shell exists: a `run_on_connect` script is producing the
+    /// lines the pane is showing. It offers only what does not need a shell.
+    Script,
+    Shell,
+    /// Never promises `Esc Esc` or the scrollback, neither of which applies.
+    AltScreen,
+    Prefix,
+    PrefixAltScreen,
+    Scroll,
+}
+
+impl Footer {
+    const ALL: [Footer; 6] =
+        [Footer::Script, Footer::Shell, Footer::AltScreen, Footer::Prefix, Footer::PrefixAltScreen, Footer::Scroll];
+
+    fn hint(self, strings: &Strings) -> &'static str {
+        match self {
+            Footer::Script => strings.session_pane_hint_script,
+            Footer::Shell => strings.session_pane_hint,
+            Footer::AltScreen => strings.session_pane_hint_alt_screen,
+            Footer::Prefix => strings.session_pane_prefix_hint,
+            Footer::PrefixAltScreen => strings.session_pane_prefix_hint_alt_screen,
+            Footer::Scroll => strings.session_pane_hint_scroll,
+        }
+    }
+
+    /// The footer's rows in a frame `width` wide.
+    ///
+    /// **Padded to the height of the tallest hint**, which is the whole reason
+    /// it takes a width. The footer's height decides the pane's, and the
+    /// pane's is the remote PTY's: without the padding, opening vim, scrolling
+    /// back or the shell taking over from the script would resize the session
+    /// and make the remote repaint.
+    pub fn lines(self, width: u16, strings: &Strings) -> Vec<Line<'static>> {
+        // The same width `chrome::footer_height` measures against — the
+        // block's two border columns are not text.
+        let inner = width.saturating_sub(2);
+        let height = |lines: &[Line]| widgets::wrapped_height(lines, inner);
+        let tallest = Self::ALL.iter().map(|f| height(&[widgets::hint_line(f.hint(strings))])).max().unwrap_or(0);
+        let mut lines = vec![widgets::hint_line(self.hint(strings))];
+        while height(&lines) < tallest {
+            lines.push(Line::from(""));
+        }
+        lines
+    }
+}
+
 pub struct SessionPaneState {
     server_name: String,
-    parser: vt100::Parser,
+    emulator: Emulator,
     prefix: Prefix,
+    /// Whether the keys move the view instead of going to the remote.
+    scrolling: bool,
     dirty: bool,
     /// The totals the one-off probe learned, and the used figures re-read
     /// while the session is open. Title-only, and never persisted: the vault's
@@ -94,8 +145,9 @@ impl SessionPaneState {
     pub fn new(server_name: String, cols: u16, rows: u16) -> Self {
         Self {
             server_name,
-            parser: vt100::Parser::new(rows, cols, SCROLLBACK),
+            emulator: Emulator::new(cols, rows, SCROLLBACK),
             prefix: Prefix::Idle,
+            scrolling: false,
             dirty: true,
             mem_total_bytes: None,
             disk_total_bytes: None,
@@ -103,9 +155,20 @@ impl SessionPaneState {
         }
     }
 
-    /// Bytes from the remote, straight into the parser.
+    /// Bytes from the remote, straight into the emulator.
     pub fn feed(&mut self, bytes: &[u8]) {
-        self.parser.process(bytes);
+        self.emulator.feed(bytes);
+        // A full-screen program has no scrollback to look at, so it takes the
+        // keys back.
+        if self.alt_screen() {
+            self.scrolling = false;
+        }
+        // Repeated on every feed and not only when the mode ends, because the
+        // shell's grid cannot be reached while the program is up: it would
+        // come back still scrolled, with nothing left to say so.
+        if !self.scrolling {
+            self.emulator.scroll(Scroll::Bottom);
+        }
         self.dirty = true;
     }
 
@@ -119,24 +182,17 @@ impl SessionPaneState {
         self.feed(b"\r\n");
     }
 
-    /// Follows the pane, and tells the parser before the remote is told.
+    /// Follows the pane, and tells the emulator before the remote is told.
     ///
-    /// **Narrowing loses the tail of every line already on the grid, and
-    /// widening does not bring it back.** `vt100::Grid::set_size` resizes each
-    /// row with `Cell::new()` padding, which truncates rather than reflows —
-    /// there is no rewrap in the crate to reach for. That is what a plain
-    /// xterm does too, but most terminals people actually use (VTE, kitty,
-    /// alacritty, wezterm) reflow, so it reads as a regression against the
-    /// terminal the app is running in. `narrowing_truncates_what_is_already_on
-    /// _the_grid` pins it so a later backend change is a deliberate one.
+    /// What is already on the grid is rewrapped, so narrowing loses nothing and
+    /// widening puts a wrapped line back together (#55).
     ///
     /// The grid's width has to stay equal to the width the remote was told:
     /// autowrap happens at the grid edge, so a grid wider than the remote's
     /// idea of the window would let a long line run past the visible area
-    /// instead of wrapping into it. That rules out the obvious workaround of
-    /// only ever growing.
+    /// instead of wrapping into it.
     pub fn resize(&mut self, cols: u16, rows: u16) {
-        self.parser.screen_mut().set_size(rows, cols);
+        self.emulator.resize(cols, rows);
         self.dirty = true;
     }
 
@@ -181,7 +237,7 @@ impl SessionPaneState {
     /// On the title and not the footer, deliberately. The footer is what sizes
     /// the pane — `viewport` counts its wrapped rows — so a line that grows
     /// when the first reading lands would resize the remote PTY mid-session,
-    /// and narrowing a `vt100` grid truncates every line already on it.
+    /// and a full-screen program repaints on every one of those.
     fn usage_title(&self, strings: &Strings) -> String {
         let mut title = format!("{}{}", strings.session_pane_title_prefix, self.server_name);
         if let (Some(used), Some(total)) = (self.usage.mem_used_bytes, self.mem_total_bytes) {
@@ -201,11 +257,23 @@ impl SessionPaneState {
     /// ordinary idiom in exactly those programs and a detach closes the
     /// session. `Ctrl+B d` still works everywhere.
     pub fn alt_screen(&self) -> bool {
-        self.parser.screen().alternate_screen()
+        self.emulator.alternate_screen()
     }
 
-    pub fn prefix_armed(&self) -> bool {
-        matches!(self.prefix, Prefix::Armed)
+    /// The footer for the state the pane is in.
+    ///
+    /// `script_running` is the flow's to know: the pane is fed the script's
+    /// lines like any others. The prefix hint is not shown then, because most
+    /// of what it offers needs a shell.
+    pub fn footer(&self, script_running: bool) -> Footer {
+        match (self.scrolling, script_running, matches!(self.prefix, Prefix::Armed), self.alt_screen()) {
+            (true, ..) => Footer::Scroll,
+            (_, true, ..) => Footer::Script,
+            (_, _, true, true) => Footer::PrefixAltScreen,
+            (_, _, true, false) => Footer::Prefix,
+            (_, _, false, true) => Footer::AltScreen,
+            (_, _, false, false) => Footer::Shell,
+        }
     }
 
     /// True once, for each change since the last frame — the flow redraws on
@@ -276,6 +344,10 @@ impl SessionPaneState {
             self.dirty = true;
             return PaneOutcome::Nothing;
         }
+        if self.scrolling {
+            self.scroll_key(key);
+            return PaneOutcome::Nothing;
+        }
         // On the alternate screen `Esc` is not held at all: it is the key vim
         // and less are waiting for, and a third of a second of latency on it
         // is the most noticeable delay the pane could introduce.
@@ -298,27 +370,55 @@ impl SessionPaneState {
     fn prefix_command(&mut self, key: KeyEvent) -> PaneOutcome {
         match (key.code, key.modifiers) {
             (KeyCode::Char('d'), KeyModifiers::NONE) => PaneOutcome::Detach,
-            (KeyCode::Char('b'), KeyModifiers::CONTROL) => PaneOutcome::Send(vec![PREFIX]),
+            (KeyCode::Char('b'), KeyModifiers::CONTROL) if !self.scrolling => PaneOutcome::Send(vec![PREFIX]),
+            // The modifiers are not looked at: on many keyboard layouts `[`
+            // is typed with AltGr, which some terminals report.
+            (KeyCode::Char('['), _) if !self.alt_screen() => {
+                self.scrolling = true;
+                PaneOutcome::Nothing
+            }
             _ => PaneOutcome::Nothing,
         }
+    }
+
+    /// A key while looking back (#56). None of them reach the remote, which is
+    /// what makes plain `PgUp` safe here and nowhere else in the pane.
+    ///
+    /// Reaching the bottom again follows the output without leaving the mode,
+    /// as on the script run screen.
+    fn scroll_key(&mut self, key: KeyEvent) {
+        self.dirty = true;
+        let to = match key.code {
+            KeyCode::Up => Scroll::Delta(1),
+            KeyCode::Down => Scroll::Delta(-1),
+            KeyCode::PageUp => Scroll::PageUp,
+            KeyCode::PageDown => Scroll::PageDown,
+            KeyCode::Home => Scroll::Top,
+            KeyCode::End => Scroll::Bottom,
+            KeyCode::Esc | KeyCode::Char('q') => {
+                self.scrolling = false;
+                Scroll::Bottom
+            }
+            _ => return,
+        };
+        self.emulator.scroll(to);
     }
 
     /// DECCKM comes off the live screen, so the arrows are whatever the
     /// program currently running asked for rather than a guess.
     fn encode(&self, key: KeyEvent) -> Option<Vec<u8>> {
-        vt_input::encode(key, self.parser.screen().application_cursor())
+        vt_input::encode(key, self.emulator.application_cursor())
     }
 
     pub fn render(&mut self, frame: &mut Frame, area: Rect, strings: &Strings) {
-        // The style rides on the block and not on the widget: `PseudoTerminal`
-        // renders a `Clear` before anything else, which resets cells to the
-        // terminal's own default, and `Block::render` paints its style over
-        // the whole area afterwards. That is `widgets::clear_surface`'s rule
-        // honoured through the only hook the widget offers — its own `style`
-        // is stored and never read.
+        // The style rides on the block, which paints it over the whole area
+        // after the `Clear` has reset the cells; the emulator then overwrites
+        // the interior with the remote's own.
         let block = widgets::panel(&self.usage_title(strings)).style(theme::root());
-        let cursor = Cursor::default().style(Style::default().fg(theme::accent()));
-        frame.render_widget(PseudoTerminal::new(self.parser.screen()).block(block).cursor(cursor), area);
+        let inner = block.inner(area);
+        frame.render_widget(Clear, area);
+        frame.render_widget(block, area);
+        self.emulator.render(inner, frame.buffer_mut(), Style::default().fg(theme::accent()));
     }
 
     /// The whole frame: the app's header and `footer` around the pane.
@@ -327,70 +427,36 @@ impl SessionPaneState {
     /// measure it. Each used to call `chrome::render` itself, and all of them
     /// handed it the title *prefix* as the screen name — so the header read
     /// `Session:` and the test frames agreed with it.
-    pub fn render_screen(&mut self, frame: &mut Frame, area: Rect, footer: Vec<Line<'static>>, strings: &Strings) {
+    pub fn render_screen(&mut self, frame: &mut Frame, area: Rect, footer: Footer, strings: &Strings) {
         crate::tui::chrome::paint_background(frame, area);
+        let footer = footer.lines(area.width, strings);
         let body = crate::tui::chrome::render(frame, area, strings.session_pane_screen, footer, strings);
         self.render(frame, body, strings);
     }
 }
 
-/// The pane's own footer, which is also what sizes it — the frame's body rect
-/// depends on how many rows the footer wraps to.
-///
-/// Free rather than a method because `viewport` has to be answerable before
-/// there is a `SessionPaneState`: the remote PTY is sized during the connect.
-pub fn footer(prefix_armed: bool, alt_screen: bool, strings: &Strings) -> Vec<Line<'static>> {
-    let hint = match (prefix_armed, alt_screen) {
-        (true, _) => strings.session_pane_prefix_hint,
-        // Never promises `Esc Esc` where it does not apply.
-        (false, true) => strings.session_pane_hint_alt_screen,
-        (false, false) => strings.session_pane_hint,
-    };
-    vec![widgets::hint_line(hint)]
-}
-
-/// The footer for the phase before the shell exists: a `run_on_connect` script
-/// is producing the lines the pane is showing.
-///
-/// **Padded to the height the shell's footer will take**, and that is the whole
-/// reason it takes a width. The body rect is derived from the footer, so a
-/// shorter hint here would make the pane one row taller than the shell is about
-/// to inherit — and narrowing a `vt100` grid cuts the tail off every line
-/// already on it (#55), which here is exactly the script output somebody was
-/// waiting to read.
-///
-/// It names only `Ctrl+B d`, because that is the only binding live in this
-/// phase: there is no shell to send anything else to.
-pub fn script_footer(width: u16, strings: &Strings) -> Vec<Line<'static>> {
-    let mut lines = vec![widgets::hint_line(strings.session_pane_hint_script)];
-    // The same width `chrome::footer_height` measures against — the block's
-    // two border columns are not text.
-    let inner = width.saturating_sub(2);
-    let target = widgets::wrapped_height(&footer(false, false, strings), inner);
-    while widgets::wrapped_height(&lines, inner) < target {
-        lines.push(Line::from(""));
-    }
-    lines
-}
-
 /// The size the remote PTY should be, for a frame of `area`.
 ///
 /// `None` when the frame leaves too little to run a shell in — the flow says
-/// so and returns *before* connecting, so there is nothing to undo.
+/// so and returns *before* connecting, so there is nothing to undo. Free
+/// rather than a method for the same reason: there is no `SessionPaneState`
+/// yet when the PTY is sized.
 ///
 /// Goes through `chrome::body` and `widgets::panel(..).inner(..)` rather than
 /// subtracting borders by hand, and `render` derives its own rect the same
 /// way, so the two cannot disagree about what fits. A remote whose idea of the
 /// window is wrong is not something the user can see or correct.
-pub fn viewport(area: Rect, footer: &[Line<'_>]) -> Option<(u16, u16)> {
-    let inner = widgets::panel("").inner(crate::tui::chrome::body(area, footer));
+pub fn viewport(area: Rect, strings: &Strings) -> Option<(u16, u16)> {
+    // Any footer would do: they are all the same height.
+    let footer = Footer::Shell.lines(area.width, strings);
+    let inner = widgets::panel("").inner(crate::tui::chrome::body(area, &footer));
     (inner.width >= MIN_PANE_COLS && inner.height >= MIN_PANE_ROWS).then_some((inner.width, inner.height))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::i18n::EN;
+    use crate::i18n::{EN, ES, RU, TR};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
 
@@ -433,9 +499,9 @@ mod tests {
         let mut pane = pane();
         let now = Instant::now();
         assert_eq!(sent(pane.handle_key(ctrl('b'), now)), None, "the prefix is never forwarded on its own");
-        assert!(pane.prefix_armed());
+        assert_eq!(pane.footer(false), Footer::Prefix);
         assert_eq!(sent(pane.handle_key(ctrl('b'), now)), Some(vec![PREFIX]));
-        assert!(!pane.prefix_armed());
+        assert_eq!(pane.footer(false), Footer::Shell);
     }
 
     #[test]
@@ -455,7 +521,7 @@ mod tests {
         for c in ['q', 'x', 'j'] {
             pane.handle_key(ctrl('b'), now);
             assert_eq!(sent(pane.handle_key(key(KeyCode::Char(c)), now)), None, "Ctrl+B {c}");
-            assert!(!pane.prefix_armed(), "and the prefix is spent either way");
+            assert_eq!(pane.footer(false), Footer::Shell, "and the prefix is spent either way");
         }
     }
 
@@ -465,7 +531,7 @@ mod tests {
         let now = Instant::now();
         pane.handle_key(ctrl('b'), now);
         assert_eq!(sent(pane.handle_key(key(KeyCode::Esc), now)), None);
-        assert!(!pane.prefix_armed());
+        assert_eq!(pane.footer(false), Footer::Shell);
     }
 
     /// A lone `Esc` still has to reach the remote, or the pane would be
@@ -507,18 +573,151 @@ mod tests {
         assert_eq!(sent(pane.handle_key(key(KeyCode::Esc), late)), Some(vec![0x1b, 0x1b]));
     }
 
-    /// The pane the script writes into has to be the size the shell inherits:
-    /// `vt100` truncates on a narrowing resize and never brings the text back
-    /// (#55), so a shorter script-phase footer would eat the script's own
-    /// output the moment the shell started.
+    /// No state of the pane may change its size: that would be a window change
+    /// for the remote, and the script has to write into the size the shell
+    /// inherits.
     #[test]
-    fn the_script_footer_sizes_the_pane_exactly_as_the_shell_footer_does() {
-        for width in [40, 60, 80, 100, 132] {
-            let area = Rect { x: 0, y: 0, width, height: 30 };
-            let shell = viewport(area, &footer(false, false, &EN));
-            let script = viewport(area, &script_footer(width, &EN));
-            assert_eq!(shell, script, "width {width}");
+    fn every_footer_leaves_the_pane_the_same_size() {
+        for strings in [&EN, &TR, &ES, &RU] {
+            for width in 24..=200 {
+                let area = Rect { x: 0, y: 0, width, height: 40 };
+                let heights = Footer::ALL.map(|f| crate::tui::chrome::body(area, &f.lines(width, strings)).height);
+                assert!(heights.iter().all(|h| *h == heights[0]), "width {width}: {heights:?}");
+            }
         }
+    }
+
+    fn numbered(pane: &mut SessionPaneState, lines: std::ops::Range<usize>) {
+        for n in lines {
+            pane.feed_line(&format!("line {n}"));
+        }
+    }
+
+    fn top(pane: &mut SessionPaneState) -> String {
+        drawn(pane, 40, 10)[0].clone()
+    }
+
+    fn look_back(pane: &mut SessionPaneState) {
+        let now = Instant::now();
+        assert_eq!(sent(pane.handle_key(ctrl('b'), now)), None);
+        assert_eq!(sent(pane.handle_key(key(KeyCode::Char('[')), now)), None);
+    }
+
+    fn press(pane: &mut SessionPaneState, code: KeyCode) {
+        assert_eq!(sent(pane.handle_key(key(code), Instant::now())), None, "{code:?} reached the remote");
+    }
+
+    /// 30 lines and the row the cursor is on, through a window of 10.
+    #[test]
+    fn looking_back_moves_over_what_scrolled_off() {
+        let mut pane = pane();
+        numbered(&mut pane, 0..30);
+        assert_eq!(top(&mut pane), "line 21");
+
+        look_back(&mut pane);
+        assert_eq!(pane.footer(false), Footer::Scroll);
+        assert_eq!(top(&mut pane), "line 21", "entering moves nothing");
+        for (code, expected) in [
+            (KeyCode::Up, "line 20"),
+            (KeyCode::PageUp, "line 10"),
+            (KeyCode::Down, "line 11"),
+            (KeyCode::Home, "line 0"),
+            (KeyCode::Up, "line 0"),
+            (KeyCode::PageDown, "line 10"),
+            (KeyCode::End, "line 21"),
+            (KeyCode::Down, "line 21"),
+        ] {
+            press(&mut pane, code);
+            assert_eq!(top(&mut pane), expected, "after {code:?}");
+        }
+
+        for leave in [KeyCode::Esc, KeyCode::Char('q')] {
+            press(&mut pane, KeyCode::PageUp);
+            press(&mut pane, leave);
+            assert_eq!(pane.footer(false), Footer::Shell);
+            assert_eq!(top(&mut pane), "line 21", "{leave:?} goes back to the newest line");
+            look_back(&mut pane);
+        }
+    }
+
+    #[test]
+    fn output_does_not_move_a_view_that_is_looking_back() {
+        let mut pane = pane();
+        numbered(&mut pane, 0..30);
+        look_back(&mut pane);
+        press(&mut pane, KeyCode::Up);
+        numbered(&mut pane, 30..40);
+        assert_eq!(top(&mut pane), "line 20");
+
+        // Back on the newest line it follows again, still in the mode.
+        press(&mut pane, KeyCode::End);
+        numbered(&mut pane, 40..50);
+        assert_eq!(top(&mut pane), "line 41");
+        assert_eq!(pane.footer(false), Footer::Scroll);
+    }
+
+    #[test]
+    fn nothing_is_sent_while_looking_back_but_the_prefix_still_detaches() {
+        let mut pane = pane();
+        let now = Instant::now();
+        look_back(&mut pane);
+        for code in [KeyCode::Char('x'), KeyCode::Enter, KeyCode::Tab, KeyCode::Left] {
+            press(&mut pane, code);
+        }
+        assert_eq!(sent(pane.handle_key(ctrl('c'), now)), None);
+        assert_eq!(sent(pane.handle_key(ctrl('b'), now)), None);
+        assert_eq!(sent(pane.handle_key(ctrl('b'), now)), None, "not even the prefix itself");
+        assert_eq!(pane.footer(false), Footer::Scroll);
+
+        pane.handle_key(ctrl('b'), now);
+        assert!(is_detach(pane.handle_key(key(KeyCode::Char('d')), now)));
+    }
+
+    /// Outside the mode the same keys are the remote's.
+    #[test]
+    fn the_scroll_keys_belong_to_the_remote_until_asked_for() {
+        let mut pane = pane();
+        let now = Instant::now();
+        numbered(&mut pane, 0..30);
+        assert_eq!(sent(pane.handle_key(key(KeyCode::PageUp), now)), Some(b"\x1b[5~".to_vec()));
+        assert_eq!(sent(pane.handle_key(key(KeyCode::Char('[')), now)), Some(b"[".to_vec()));
+        assert_eq!(top(&mut pane), "line 21");
+    }
+
+    #[test]
+    fn a_full_screen_program_has_nothing_to_look_back_at() {
+        let mut pane = pane();
+        pane.feed(b"\x1b[?1049h");
+        look_back(&mut pane);
+        assert_eq!(pane.footer(false), Footer::AltScreen);
+    }
+
+    /// The program takes the keys back, and the shell is at its newest line
+    /// when the program ends rather than silently still scrolled.
+    #[test]
+    fn a_full_screen_program_starting_ends_the_look_back() {
+        let mut pane = pane();
+        numbered(&mut pane, 0..30);
+        look_back(&mut pane);
+        press(&mut pane, KeyCode::Home);
+        pane.feed(b"\x1b[?1049h");
+        assert_eq!(pane.footer(false), Footer::AltScreen);
+        pane.feed(b"\x1b[?1049l");
+        assert_eq!(pane.footer(false), Footer::Shell);
+        assert_eq!(top(&mut pane), "line 21");
+    }
+
+    /// The script's output is the likeliest reason to look back, so it works
+    /// before there is a shell too.
+    #[test]
+    fn a_running_script_can_be_looked_back_over() {
+        let mut pane = pane();
+        numbered(&mut pane, 0..30);
+        assert_eq!(pane.footer(true), Footer::Script);
+        look_back(&mut pane);
+        assert_eq!(pane.footer(true), Footer::Scroll);
+        press(&mut pane, KeyCode::Home);
+        assert_eq!(top(&mut pane), "line 0");
     }
 
     /// Mashing `Esc` is the ordinary idiom in vim, less and htop, and a detach
@@ -553,10 +752,9 @@ mod tests {
 
     #[test]
     fn a_frame_with_no_room_for_a_shell_reports_none() {
-        let footer = footer(false, false, &EN);
-        assert!(viewport(Rect { x: 0, y: 0, width: 100, height: 30 }, &footer).is_some());
-        assert!(viewport(Rect { x: 0, y: 0, width: 18, height: 30 }, &footer).is_none(), "too narrow");
-        assert!(viewport(Rect { x: 0, y: 0, width: 100, height: 5 }, &footer).is_none(), "too short");
+        assert!(viewport(Rect { x: 0, y: 0, width: 100, height: 30 }, &EN).is_some());
+        assert!(viewport(Rect { x: 0, y: 0, width: 18, height: 30 }, &EN).is_none(), "too narrow");
+        assert!(viewport(Rect { x: 0, y: 0, width: 100, height: 5 }, &EN).is_none(), "too short");
     }
 
     /// The test that stops the two arithmetics drifting. `viewport` sizes the
@@ -567,8 +765,7 @@ mod tests {
         let (width, height) = (80u16, 24u16);
         let area = Rect { x: 0, y: 0, width, height };
         let strings = &EN;
-        let hint = footer(false, false, strings);
-        let (cols, rows) = viewport(area, &hint).expect("80x24 has room");
+        let (cols, rows) = viewport(area, strings).expect("80x24 has room");
 
         let mut pane = SessionPaneState::new("web-1".into(), cols, rows);
         // Exactly as wide as the pane says it is, on its last row: one column
@@ -583,7 +780,7 @@ mod tests {
         terminal
             // The same call the app makes, so the body rect `render` draws the
             // panel into is the one `viewport` measured the inside of.
-            .draw(|frame| pane.render_screen(frame, area, hint.clone(), strings))
+            .draw(|frame| pane.render_screen(frame, area, Footer::Shell, strings))
             .expect("render");
 
         let buffer = terminal.backend().buffer();
@@ -598,7 +795,7 @@ mod tests {
         let width = 100u16;
         let mut pane = SessionPaneState::new("web-1".into(), 40, 10);
         let mut terminal = Terminal::new(TestBackend::new(width, 24)).expect("test backend");
-        terminal.draw(|frame| pane.render_screen(frame, frame.area(), footer(false, false, &EN), &EN)).expect("render");
+        terminal.draw(|frame| pane.render_screen(frame, frame.area(), Footer::Shell, &EN)).expect("render");
 
         let buffer = terminal.backend().buffer();
         let header: String = (0..width).map(|x| buffer[(x, 0)].symbol()).collect();
@@ -617,39 +814,38 @@ mod tests {
         assert!(rendered.contains("web-1"));
     }
 
-    /// Narrowing the pane truncates every line already on the grid, and
-    /// widening it back does not restore them — `vt100` pads and truncates
-    /// rather than reflowing. Pinned rather than fixed: the grid's width must
-    /// equal the width the remote was told, or autowrap happens in the wrong
-    /// column, so "only ever grow the grid" is not available. Replacing the
-    /// backend with one that reflows is the real fix, and it should be a
-    /// deliberate change rather than something this test starts passing by
-    /// accident.
-    #[test]
-    fn narrowing_truncates_what_is_already_on_the_grid() {
-        let mut pane = SessionPaneState::new("web-1".into(), 70, 10);
-        pane.feed(b"Welcome to Ubuntu 24.04.4 LTS (GNU/Linux 6.8.0-generic x86_64)");
-        assert_eq!(pane.parser.screen().contents(), "Welcome to Ubuntu 24.04.4 LTS (GNU/Linux 6.8.0-generic x86_64)");
-
-        pane.resize(36, 10);
-        assert_eq!(pane.parser.screen().contents(), "Welcome to Ubuntu 24.04.4 LTS (GNU/L");
-
-        pane.resize(70, 10);
-        assert_eq!(pane.parser.screen().contents(), "Welcome to Ubuntu 24.04.4 LTS (GNU/L", "widening cannot undo it");
+    /// The pane's interior, row by row as drawn.
+    fn drawn(pane: &mut SessionPaneState, cols: u16, rows: u16) -> Vec<String> {
+        let mut terminal = Terminal::new(TestBackend::new(cols + 4, rows + 2)).expect("test backend");
+        let mut inner = Rect::default();
+        terminal
+            .draw(|frame| {
+                inner = widgets::panel("").inner(frame.area());
+                pane.render(frame, frame.area(), &EN);
+            })
+            .expect("render");
+        let buffer = terminal.backend().buffer();
+        (inner.top()..inner.bottom())
+            .map(|y| (inner.left()..inner.right()).map(|x| buffer[(x, y)].symbol()).collect::<String>().trim_end().to_string())
+            .collect()
     }
 
-    /// Widening alone never loses anything, which is worth stating next to the
-    /// test above: the damage needs a narrowing, not any resize at all.
+    /// Narrowing rewraps what is already on the grid, and widening puts it back
+    /// together (#55). With the `vt100` backend the first resize cut the line
+    /// at column 36 and the second could not undo it.
     #[test]
-    fn widening_keeps_everything_and_wraps_stay_wrapped() {
-        let mut pane = SessionPaneState::new("web-1".into(), 36, 10);
-        pane.feed(b"Welcome to Ubuntu 24.04.4 LTS (GNU/Linux 6.8.0-generic x86_64)");
-        pane.resize(70, 20);
+    fn a_resize_rewraps_what_is_already_on_the_grid() {
+        const BANNER: &str = "Welcome to Ubuntu 24.04.4 LTS (GNU/Linux 6.8.0-generic x86_64)";
+        let mut pane = SessionPaneState::new("web-1".into(), 70, 10);
+        pane.feed(BANNER.as_bytes());
+        pane.feed(b"\x1b[?25l");
 
-        assert_eq!(pane.parser.screen().size(), (20, 70));
-        let contents = pane.parser.screen().contents();
-        assert!(contents.starts_with("Welcome to Ubuntu 24.04.4 LTS (GNU/L"));
-        assert!(contents.contains("x86_64)"), "nothing is lost, it stays wrapped where it landed");
+        pane.resize(36, 10);
+        assert_eq!(drawn(&mut pane, 36, 10)[..2], [&BANNER[..36], &BANNER[36..]], "the tail moved to the next row");
+
+        pane.resize(70, 10);
+        let rows = drawn(&mut pane, 70, 10);
+        assert_eq!(rows[..2], [BANNER, ""], "and back onto one");
     }
 
     fn snapshot() -> SystemInfo {
@@ -702,16 +898,15 @@ mod tests {
 
     /// On the title and never the footer. `viewport` measures the footer's
     /// wrapped rows, so a live figure there would resize the remote PTY the
-    /// moment the first reading landed — and narrowing a `vt100` grid cuts the
-    /// tail off every line already on it.
+    /// moment the first reading landed.
     #[test]
     fn a_live_reading_never_resizes_the_pane() {
         let area = Rect::new(0, 0, 80, 24);
-        let before = viewport(area, &footer(false, false, &EN));
+        let before = viewport(area, &EN);
         let mut pane = SessionPaneState::new("web-1".into(), 76, 10);
         pane.set_totals(&snapshot());
         pane.set_usage(Usage { mem_used_bytes: Some(9 * 1_073_741_824), disk_used_bytes: Some(1) });
-        assert_eq!(viewport(area, &footer(false, false, &EN)), before);
+        assert_eq!(viewport(area, &EN), before);
     }
 
     /// The app's own lines have to arrive as a terminal expects them: a bare
@@ -721,7 +916,7 @@ mod tests {
         let mut pane = pane();
         pane.feed_line("-L 8080 -> localhost:80");
         pane.feed_line("second");
-        let contents = pane.parser.screen().contents();
+        let contents = pane.emulator.contents();
         assert!(contents.starts_with("-L 8080 -> localhost:80\nsecond"), "got {contents:?}");
     }
 }

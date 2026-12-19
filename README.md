@@ -13,12 +13,11 @@ so `vim`, `htop`, `tmux` and Ctrl+C behave exactly as they would under plain
 ## Features
 
 - **Encrypted vault** — Argon2id-derived key, AES-256-GCM, authenticated header
-- **Four security modes** — from no prompt at all to a code-only daily unlock with the password as fallback
+- **Four security modes** — from no prompt at all to a code-only daily unlock with the password kept for when it is needed
 - **Two connect modes** — a full-screen PTY passthrough (byte-for-byte, with
   window-resize forwarding) or the session drawn in a pane with the app still on
   screen; `Enter` runs the one you picked in Settings and `t` runs the other.
-  The pane does not reflow: narrowing the window cuts the tail off the lines
-  already on screen, as a plain xterm does
+  The pane reflows: text already on screen is rewrapped when the window changes
 - **TOFU host keys** — fingerprints are pinned on first connect and a mismatch
   refuses the connection
 - **System info** — CPU / RAM / disk / GPU snapshot fetched on connect and shown
@@ -30,8 +29,8 @@ so `vim`, `htop`, `tmux` and Ctrl+C behave exactly as they would under plain
   client: upload and download files or whole folders, with progress and a
   cancel key
 - **Search** — `/` filters the server list by name, host or username
-- **Keybinding overlay** — `F2` (or `?` on the lists) shows what the current
-  screen can do
+- **Built-in help** — `F2` (or `?` on the lists) opens a short manual on the
+  page about the current screen, with a page listing that screen's keys
 - **Four UI languages** — English, Turkish, Spanish, Russian
 
 ## Platform
@@ -93,14 +92,15 @@ from a service manager.
 | Screen | Keys |
 |---|---|
 | Server list | `Enter` connect · `t` connect the other way · `/` search · `a` add · `e` edit · `d` delete · `s` scripts · `f` files · `l` lock · `F1` settings · `q` quit |
-| Forms | `Tab` next field · `Ctrl+Enter` save · `Esc` cancel |
+| Forms | `Tab` next field · `Ctrl+S` save (`Ctrl+Enter` too, where the terminal can tell it from `Enter`) · `Esc` cancel |
 | Script list | `Enter` run · `m` run on several servers · `a` add · `e` edit · `d` delete · `Esc` back |
 | Step editor | `←`/`→` change condition · `Ctrl+↑`/`Ctrl+↓` reorder · `Esc` cancel |
 | Run log | `↑`/`↓` `PgUp`/`PgDn` `Home` scroll · `End` follow the tail |
 | File browser | `Tab` switch pane · `Enter` open · `Backspace` up · `Space` mark · `t` transfer · `r` refresh · `.` hidden files · `Esc` back |
-| Session pane | `Ctrl+B` `d` detach · `Ctrl+B` `Ctrl+B` send a literal `Ctrl+B` · `Esc` `Esc` quick detach (off inside full-screen programs like vim) · every other key goes to the remote shell |
+| Session pane | `Ctrl+B` `d` detach · `Ctrl+B` `[` scroll back (`↑`/`↓` `PgUp`/`PgDn` `Home`/`End`, `Esc` or `q` to return) · `Ctrl+B` `Ctrl+B` send a literal `Ctrl+B` · `Esc` `Esc` quick detach (off inside full-screen programs like vim) · every other key goes to the remote shell |
 | Settings | `←`/`→` switch tab · `Esc` back |
-| Anywhere | `F2` keybindings, and `?` on the lists and the run log |
+| Anywhere | `F2` help, and `?` on the lists and the run log |
+| Help | `←`/`→` page · `↑`/`↓` `PgUp`/`PgDn` `Home`/`End` scroll · `Esc` or `q` close |
 
 While `/` is open every key is filter text, so the single-letter shortcuts are
 unavailable until `Enter` (connect, keeping the filter) or `Esc` (clear it).
@@ -215,9 +215,21 @@ one. These two modes are offered only when a credential store is actually
 reachable; on a headless server there usually is none, and the setup screen says
 so rather than quietly downgrading you.
 
-**Mode 1 has no fallback unless you set one.** Setup offers an optional recovery
-password. Skip it and losing the credential-store entry — an OS reinstall, a
-cleared keyring — loses the vault permanently.
+**Mode 1 has no other way in unless you set one.** Setup offers an optional
+master password. Skip it and losing the credential-store entry — an OS
+reinstall, a cleared keyring — loses the vault permanently.
+
+**Changing mode keeps your credentials.** There is one master password and one
+authenticator, and the modes are ways of combining them, so a change asks only
+for what the vault does not hold yet. The other side of that: a factor a mode
+stops using is switched off, not erased. In mode 1 a stored master password
+still opens the vault, and the authenticator secret is still inside it. The
+Security tab lists both as `stored, not asked for in this mode`.
+
+**Replacing a lost authenticator.** `F1` → Security → Change authenticator asks
+for the master password, shows a new secret, and commits it only once you have
+typed its first code; from then on the old one is refused. Once no mode is using
+the authenticator, the same tab can erase it from the vault outright.
 
 **When mode 4 asks for the password.** When this machine has no credential-store
 entry for the vault, after five wrong codes in a row, when a code is reused, and
@@ -257,8 +269,9 @@ code.
 
 That mode is gone. The first launch after upgrading asks you to set a password,
 then converts the vault to mode 4: the secret moves into the OS credential
-store, the password becomes the fallback, and the plaintext file is deleted —
-only after the replacement has been written and proved to open.
+store, the password is kept for when a code is not enough, and the plaintext
+file is deleted — only after the replacement has been written and proved to
+open.
 
 ## Development
 

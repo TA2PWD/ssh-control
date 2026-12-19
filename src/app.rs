@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{self, KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::Rect;
 use russh::ChannelMsg;
 use tokio::time::MissedTickBehavior;
@@ -22,7 +22,7 @@ use crate::i18n::{Lang, Strings};
 use crate::ssh;
 use crate::session;
 use crate::ssh::script_runner::{self, OwnedRunEvent, ScriptVars};
-use crate::terminal::TerminalGuard;
+use crate::terminal::{TerminalGuard, read_key};
 use crate::totp::{self, AuthMode};
 use crate::tui::chrome;
 use crate::tui::confirm::{ConfirmOutcome, ConfirmState};
@@ -38,13 +38,13 @@ use crate::config::{AuthMethod, ForwardRule};
 use crate::tui::scripts_list::{ScriptsListAction, ScriptsListState};
 use crate::tui::server_form::{FormMode, FormOutcome, ServerFormData, ServerFormState};
 use crate::tui::session_pane::{self, PaneOutcome, SessionPaneState};
-use crate::tui::settings::{SettingsOutcome, SettingsState};
-use crate::tui::setup::{SetupOutcome, SetupState};
+use crate::tui::settings::{SecurityAction, SettingsOutcome, SettingsState};
+use crate::tui::setup::{SetupOutcome, SetupState, StoredCredentials};
 use crate::tui::theme::{self, Theme};
 use crate::tui::totp_prompt::{TotpPromptOutcome, TotpPromptState};
 use crate::ssh::{sftp, transfer};
 use crate::tui::file_browser::{BrowserEntry, FileBrowserOutcome, FileBrowserState, Side, TransferProgress};
-use crate::tui::help::{self, HelpTopic};
+use crate::tui::help::{HelpState, HelpTopic};
 use crate::tui::overwrite::{Decision, OverwriteChoice, OverwriteState};
 use crate::tui::totp_unlock::{TotpUnlockOutcome, TotpUnlockState};
 use crate::tui::unlock::{UnlockMode, UnlockOutcome, UnlockState};
@@ -123,7 +123,7 @@ pub(crate) struct UnlockedState {
     /// The keybinding overlay. Modal while it is up: it takes the next key to
     /// dismiss itself and hands nothing through to the screen underneath, so a
     /// key pressed to close it can never also act on the list behind it.
-    pub(crate) help_open: bool,
+    pub(crate) help: Option<HelpState>,
 }
 
 pub(crate) enum AppState {
@@ -149,7 +149,7 @@ pub(crate) enum AppState {
     /// `Unopenable` is none of them: that one is permanent and says the vault
     /// cannot be opened on *this machine*, while these clear by closing another
     /// window or installing a newer build. Showing the wrong one sends the user
-    /// looking for a recovery password they do not need.
+    /// looking for a password they do not need.
     CannotOpen { title: &'static str, message: &'static str },
     /// Boxed so the enum isn't sized by its largest variant — the locked
     /// variants are tiny and this one carries the whole decrypted config.
@@ -181,6 +181,8 @@ pub(crate) enum NextStep {
     SettingsConnectModeSelected(ConnectMode),
     SettingsChangePassword { current: Zeroizing<String>, new: Zeroizing<String> },
     ChangeSecurityMode { mode: AuthMode, password: Option<Zeroizing<String>>, totp_secret: Option<Zeroizing<String>> },
+    AuthenticatorPassword { action: SecurityAction, password: Zeroizing<String> },
+    ReplaceAuthenticator(Zeroizing<String>),
     TotpPromptSubmit(String),
     TotpPromptCancel,
     GoScripts(Uuid),
@@ -335,7 +337,7 @@ impl App {
         // plaintext beside the vault, which is exactly the weakness the
         // security modes replace. Convert it before anything else, and make the
         // user set a real password in the process — otherwise the upgraded
-        // vault would have no recovery path at all.
+        // vault would have no way in but the device key.
         if self.store.totp_only_secret_exists() {
             return AppState::Locked(UnlockState::new(UnlockMode::MigrateTotpOnly));
         }
@@ -375,7 +377,7 @@ impl App {
                     unlock.error = Some(strings.err_device_not_enrolled.to_string());
                     AppState::Locked(unlock)
                 } else {
-                    // Mode 1 without a recovery password: nothing on this
+                    // Mode 1 without a password: nothing on this
                     // machine can open the vault, and saying so plainly beats a
                     // password prompt that can never succeed.
                     AppState::Unopenable
@@ -425,8 +427,7 @@ impl App {
             self.draw(terminal)?;
 
             if event::poll(Duration::from_millis(200)).map_err(AppError::Io)?
-                && let Event::Key(key) = event::read().map_err(AppError::Io)?
-                && key.kind == KeyEventKind::Press
+                && let Some(key) = read_key()?
             {
                 self.last_activity = Instant::now();
                 self.handle_key(key, terminal).await?;
@@ -541,9 +542,7 @@ impl App {
                 // One draw for the whole screen, because the help overlay has
                 // to land on top of whatever the screen drew — a second draw
                 // call would start from a cleared frame instead.
-                let help_open = u.help_open;
-                let topic = help_topic(&u.screen);
-                let UnlockedState { config, screen, .. } = &mut **u;
+                let UnlockedState { config, screen, help, .. } = &mut **u;
                 terminal.terminal.draw(|frame| {
                     let area = frame.area();
                     chrome::paint_background(frame, area);
@@ -580,8 +579,8 @@ impl App {
                         Screen::ForwardForm(state) => state.render(frame, area, strings),
                         Screen::ConfirmDeleteForward { state, .. } => state.render(frame, area, strings),
                     }
-                    if help_open {
-                        help::render(frame, area, topic, strings);
+                    if let Some(help) = help {
+                        help.render(frame, area, strings);
                     }
                 })?;
             }
@@ -729,7 +728,7 @@ impl App {
             if matches!(mode, AuthMode::PasswordTotp | AuthMode::TotpDaily)
                 && let Some(secret) = totp_secret
             {
-                unlocked.config.totp = Some(TotpConfig { secret_base32: Secret::from(&secret) });
+                unlocked.config.totp = Some(TotpConfig::new(Secret::from(&secret)));
                 self.store.save(&unlocked.config, &unlocked.master_key, &unlocked.slots)?;
             }
             Ok(unlocked)
@@ -737,7 +736,7 @@ impl App {
 
         match result {
             Ok(unlocked) => {
-                // Mode 3's prompt is driven by `config.totp`, but the user just
+                // Mode 3's prompt is driven by `active_totp`, but the user just
                 // proved a live code during enrolment; asking again immediately
                 // would be pure friction.
                 self.state = Self::unlocked_state_skipping_totp(unlocked);
@@ -913,7 +912,9 @@ impl App {
                 let Ok(mut state) = DeviceState::new() else {
                     return;
                 };
-                state.totp_secret = unlocked.config.totp.as_ref().map(|t| t.secret_base32.clone());
+                // Only a secret in use: one merely being kept would turn a
+                // mode 1 vault into a mode 4 one at the next launch.
+                state.totp_secret = unlocked.config.active_totp().map(|t| t.secret_base32.clone());
 
                 // The existing device slot was wrapped under a key this machine
                 // does not have, so it has to be replaced, not reused.
@@ -942,7 +943,7 @@ impl App {
     ///
     /// The old vault is keyed by the base32 secret sitting in plaintext beside
     /// it. That secret becomes the device-bound one, `new_password` becomes the
-    /// recovery slot, and the plaintext file goes away — but only once the
+    /// master password, and the plaintext file goes away — but only once the
     /// replacement has been written and proved to open.
     fn migrate_totp_only(&mut self, new_password: &str) {
         let strings = self.lang.strings();
@@ -965,7 +966,7 @@ impl App {
                 slots.push(keyslot::wrap_device(&state.device_key()?, &unlocked.master_key)?);
             }
 
-            unlocked.config.totp = Some(TotpConfig { secret_base32: Secret::from(&secret) });
+            unlocked.config.totp = Some(TotpConfig::new(Secret::from(&secret)));
             unlocked.slots = slots;
             self.store.save(&unlocked.config, &unlocked.master_key, &unlocked.slots)?;
             Ok(unlocked)
@@ -995,24 +996,24 @@ impl App {
     /// Shared by both unlock paths: goes straight to `MainMenu`, except when
     /// the vault has "Password + TOTP (2FA)" enabled, in which case a second
     /// factor is required before `MainMenu` becomes reachable. TOTP-only mode
-    /// never reaches this branch with `config.totp` set (mutually exclusive
+    /// never reaches this branch with an active `config.totp` (mutually exclusive
     /// with 2FA), so no second prompt is ever stacked on top of another.
     fn enter_unlocked(&mut self, unlocked: Unlocked) {
         self.state = Self::unlocked_state(unlocked);
     }
 
-    /// Goes straight to `MainMenu`, except when the vault carries a TOTP secret
+    /// Goes straight to `MainMenu`, except when the vault's mode uses a code
     /// — then a second factor is required first. Mode 4 reaches this only on
     /// its escalation path, where asking for the code after the password is the
     /// documented behaviour.
     fn unlocked_state(unlocked: Unlocked) -> AppState {
         let Unlocked { config, master_key, slots } = unlocked;
-        let screen = if config.totp.is_some() {
+        let screen = if config.active_totp().is_some() {
             Screen::TotpPrompt(TotpPromptState::new())
         } else {
             Screen::MainMenu(MainMenuState::new())
         };
-        AppState::Unlocked(Box::new(UnlockedState { config, master_key, slots, screen, status: None, help_open: false }))
+        AppState::Unlocked(Box::new(UnlockedState { config, master_key, slots, screen, status: None, help: None }))
     }
 
     /// For the paths that have *just* checked a live code — enrolment and the
@@ -1026,7 +1027,7 @@ impl App {
             slots,
             screen: Screen::MainMenu(MainMenuState::new()),
             status: None,
-            help_open: false,
+            help: None,
         }))
     }
 
@@ -1040,7 +1041,15 @@ impl App {
         };
         match next {
             NextStep::Connect(id) => self.connect_flow(terminal, id).await?,
-            NextStep::ConnectPane(id) => self.pane_connect_flow(terminal, id).await?,
+            NextStep::ConnectPane(id) => {
+                // The pane promises the remote the bytes plain `ssh` would
+                // send, and `vt_input` can only give it those from the keys a
+                // terminal reports by default.
+                terminal.plain_keys()?;
+                let ended = self.pane_connect_flow(terminal, id).await;
+                terminal.enhance_keys()?;
+                ended?
+            }
             NextStep::RunScript { origin_server_id, script_id, targets } => {
                 self.run_script_flow(terminal, origin_server_id, script_id, targets).await?
             }
@@ -1068,12 +1077,14 @@ impl App {
         // so the screens where it cannot be confused with typing offer it as
         // well, through their own `Help` outcome.
         if let AppState::Unlocked(u) = &mut self.state {
-            if u.help_open {
-                u.help_open = false;
+            if let Some(help) = &mut u.help {
+                if !help.handle_key(key) {
+                    u.help = None;
+                }
                 return NextStep::None;
             }
             if key.code == crossterm::event::KeyCode::F(2) {
-                u.help_open = true;
+                u.help = Some(HelpState::new(help_topic(&u.screen)));
                 return NextStep::None;
             }
         }
@@ -1123,6 +1134,10 @@ impl App {
                     SettingsOutcome::ChangeSecurityMode { mode, password, totp_secret } => {
                         NextStep::ChangeSecurityMode { mode, password, totp_secret }
                     }
+                    SettingsOutcome::AuthenticatorPassword { action, password } => {
+                        NextStep::AuthenticatorPassword { action, password }
+                    }
+                    SettingsOutcome::ReplaceAuthenticator(secret) => NextStep::ReplaceAuthenticator(secret),
                 },
                 Screen::TotpPrompt(state) => match state.handle_key(key) {
                     TotpPromptOutcome::None => NextStep::None,
@@ -1235,7 +1250,7 @@ impl App {
             NextStep::None => {}
             NextStep::Help => {
                 if let AppState::Unlocked(u) = &mut self.state {
-                    u.help_open = true;
+                    u.help = Some(HelpState::new(help_topic(&u.screen)));
                 }
             }
             NextStep::Quit => {
@@ -1276,8 +1291,16 @@ impl App {
                 self.with_unlocked(|u| {
                     let auto_lock_minutes = u.config.auto_lock_minutes;
                     let connect_mode = u.config.connect_mode;
-                    u.screen =
-                        Screen::Settings(SettingsState::new(lang, current_theme, auth_mode, device::credential_store_available(), auto_lock_minutes, connect_mode));
+                    let stored = Self::stored_credentials(&u.slots, &u.config);
+                    u.screen = Screen::Settings(SettingsState::new(
+                        lang,
+                        current_theme,
+                        auth_mode,
+                        stored,
+                        device::credential_store_available(),
+                        auto_lock_minutes,
+                        connect_mode,
+                    ));
                 });
             }
             NextStep::FormCancel => self.with_unlocked(|u| {
@@ -1311,6 +1334,8 @@ impl App {
             NextStep::ChangeSecurityMode { mode, password, totp_secret } => {
                 self.change_security_mode(mode, password.as_ref().map(|p| p.as_str()), totp_secret)
             }
+            NextStep::AuthenticatorPassword { action, password } => self.authenticator_action(action, &password),
+            NextStep::ReplaceAuthenticator(secret) => self.replace_authenticator(&secret),
             NextStep::TotpPromptSubmit(code) => self.verify_totp_prompt(&code),
             NextStep::TotpPromptCancel => self.state = self.locked_state(),
             // The six that await with a terminal go back to `handle_unlocked_key`.
@@ -1564,19 +1589,28 @@ impl App {
 
     /// Computed fresh each time, rather than cached, since it depends on both
     /// on-disk state (`totp_only_secret_exists`) and the decrypted config.
-    /// Derived, never stored: the slot set plus `config.totp` already say
+    /// Derived, never stored: the slot set plus `active_totp` already say
     /// which mode a vault is in, and a separate persisted field could only
     /// disagree with them.
     fn current_auth_mode(&self) -> AuthMode {
         let AppState::Unlocked(u) = &self.state else {
             return AuthMode::Password;
         };
-        match (keyslot::has(&u.slots, SLOT_DEVICE), u.config.totp.is_some()) {
+        match (keyslot::has(&u.slots, SLOT_DEVICE), u.config.active_totp().is_some()) {
             (true, true) => AuthMode::TotpDaily,
             (true, false) => AuthMode::None,
             (false, true) => AuthMode::PasswordTotp,
             (false, false) => AuthMode::Password,
         }
+    }
+
+    /// Which credentials the vault already holds, whether or not its mode asks
+    /// for them — what the mode wizard can skip collecting.
+    ///
+    /// Takes the two halves rather than the `UnlockedState` so it can be called
+    /// while the screen is borrowed.
+    fn stored_credentials(slots: &[Slot], config: &Config) -> StoredCredentials {
+        StoredCredentials { password: keyslot::has(slots, SLOT_PASSWORD), authenticator: config.totp.is_some() }
     }
 
     /// Opens the `~/.ssh/config` picker.
@@ -1911,6 +1945,15 @@ impl App {
         Ok(())
     }
 
+    /// Whether `password` is the vault's master password.
+    ///
+    /// Unwrapping the password slot *is* the check: the AES-GCM tag decides, so
+    /// there is no key comparison here to leak a timing signal, and no verifier
+    /// field that would double as a cheaper offline brute-force oracle.
+    fn password_opens(slots: &[Slot], password: &str) -> bool {
+        keyslot::find(slots, SLOT_PASSWORD).is_some_and(|slot| keyslot::unwrap_password(slot, password).is_ok())
+    }
+
     /// Re-verifies `current` against the held key (same salt/params) before
     /// re-encrypting the whole config under a freshly-derived key from `new`
     /// with a brand-new random salt.
@@ -1923,15 +1966,7 @@ impl App {
             return Ok(());
         };
 
-        // Unwrapping the password slot *is* the check that `current` is right:
-        // the AES-GCM tag decides, so there is no key comparison here to leak a
-        // timing signal, and no verifier field that would double as a cheaper
-        // offline brute-force oracle.
-        let wrong_password = match keyslot::find(&u.slots, SLOT_PASSWORD) {
-            Some(slot) => keyslot::unwrap_password(slot, current).is_err(),
-            None => true,
-        };
-        if wrong_password {
+        if !Self::password_opens(&u.slots, current) {
             settings.error = Some(strings.err_current_password_wrong.to_string());
             return Ok(());
         }
@@ -2011,6 +2046,11 @@ impl App {
     /// only the wrapped copies of that key, plus whatever the new mode needs in
     /// the credential store.
     ///
+    /// `None` for either credential means "the one already stored". Neither is
+    /// ever dropped by a mode that does not use it: the password slot stays and
+    /// the authenticator is switched off rather than removed, so going back
+    /// needs nothing re-entered.
+    ///
     /// Write order matters and is the same rule as everywhere else: the
     /// credential-store entry goes first, because a stray entry is harmless
     /// while a vault whose device slot points at an entry that was never
@@ -2021,6 +2061,25 @@ impl App {
             return;
         };
         let wants_device = matches!(mode, AuthMode::None | AuthMode::TotpDaily);
+        let wants_totp = matches!(mode, AuthMode::PasswordTotp | AuthMode::TotpDaily);
+
+        // Read before anything is written. Modes 1 and 4 each replace the
+        // other's entry, and the vault on disk keeps needing the old one until
+        // the save below succeeds. Failing to read it fails the change here,
+        // while nothing has been touched.
+        let previous_entry = if wants_device {
+            match self.store.device_store().and_then(|d| d.read()) {
+                Ok(entry) => entry,
+                Err(e) => {
+                    if let Screen::Settings(settings) = &mut u.screen {
+                        settings.error = Some(format!("{}{e}", strings.save_error_prefix));
+                    }
+                    return;
+                }
+            }
+        } else {
+            None
+        };
 
         let result = (|| -> Result<(Vec<Slot>, Option<TotpConfig>)> {
             let mut slots = Vec::new();
@@ -2029,20 +2088,32 @@ impl App {
                 slots.push(keyslot::wrap_password(password, KdfParams::RECOVERY, &u.master_key)?);
             } else if let Some(existing) = keyslot::find(&u.slots, SLOT_PASSWORD) {
                 // No new password typed: keep the one already on the vault
-                // rather than silently dropping the user's recovery path.
+                // rather than silently dropping it.
                 slots.push(existing.clone());
             }
 
             // Modes 3 and 4 keep the secret inside the vault as well: mode 3
             // needs it for its second factor, mode 4 for the escalation path on
-            // a machine that has no device entry yet.
-            let totp = match (&totp_secret, mode) {
-                (Some(secret), AuthMode::PasswordTotp | AuthMode::TotpDaily) => {
-                    Some(TotpConfig { secret_base32: Secret::from(secret) })
-                }
-                (None, AuthMode::PasswordTotp | AuthMode::TotpDaily) => u.config.totp.clone(),
-                _ => None,
+            // a machine that has no device entry yet. Modes 1 and 2 keep it
+            // switched off.
+            let mut totp = match &totp_secret {
+                Some(secret) => Some(TotpConfig::new(Secret::from(secret))),
+                None => u.config.totp.clone(),
             };
+            if let Some(totp) = &mut totp {
+                totp.enabled = wants_totp;
+            }
+
+            // The wizard collects whatever is missing, so neither of these can
+            // happen from the screen. They are checked because the result would
+            // be a weaker mode than the one asked for, under its name: mode 4
+            // with no secret in its entry *is* mode 1.
+            if mode != AuthMode::None && slots.is_empty() {
+                return Err(AppError::Crypto("that mode needs a master password".into()));
+            }
+            if wants_totp && totp.is_none() {
+                return Err(AppError::Crypto("that mode needs an authenticator".into()));
+            }
 
             if wants_device {
                 let mut state = DeviceState::new()?;
@@ -2053,9 +2124,6 @@ impl App {
                 slots.push(keyslot::wrap_device(&state.device_key()?, &u.master_key)?);
             }
 
-            if slots.is_empty() {
-                return Err(AppError::Crypto("that mode would leave the vault with no way in".into()));
-            }
             Ok((slots, totp))
         })();
 
@@ -2063,7 +2131,7 @@ impl App {
             Ok(pair) => pair,
             Err(e) => {
                 if wants_device && let Ok(store) = self.store.device_store() {
-                    store.delete();
+                    store.restore(previous_entry.as_ref());
                 }
                 if let Screen::Settings(settings) = &mut u.screen {
                     settings.error = Some(format!("{}{e}", strings.save_error_prefix));
@@ -2088,16 +2156,17 @@ impl App {
                 if let AppState::Unlocked(u) = &mut self.state
                     && let Screen::Settings(settings) = &mut u.screen
                 {
-                    settings.set_auth_mode(auth_mode);
+                    settings.set_auth_mode(auth_mode, Self::stored_credentials(&u.slots, &u.config));
                     settings.info = Some(strings.status_mode_changed.to_string());
                 }
             }
             Err(e) => {
                 // The on-disk vault was never replaced (writes are atomic), so
-                // undoing the in-memory half restores the previous state whole.
+                // undoing the in-memory half and putting the old entry back
+                // restores the previous state whole.
                 u.config.totp = previous_totp;
                 if wants_device && let Ok(store) = self.store.device_store() {
-                    store.delete();
+                    store.restore(previous_entry.as_ref());
                 }
                 if let Screen::Settings(settings) = &mut u.screen {
                     settings.error = Some(format!("{}{e}", strings.save_error_prefix));
@@ -2106,12 +2175,119 @@ impl App {
         }
     }
 
+    /// The password gate in front of both authenticator actions.
+    fn authenticator_action(&mut self, action: SecurityAction, password: &str) {
+        let strings = self.lang.strings();
+        let AppState::Unlocked(u) = &mut self.state else {
+            return;
+        };
+        let Screen::Settings(settings) = &mut u.screen else {
+            return;
+        };
+        if !Self::password_opens(&u.slots, password) {
+            settings.error = Some(strings.err_current_password_wrong.to_string());
+            return;
+        }
+        match action {
+            SecurityAction::ChangeAuthenticator => settings.begin_authenticator_enrolment(),
+            SecurityAction::EraseAuthenticator => self.erase_authenticator(),
+            // Not gated: the wizard collects what a mode change needs.
+            SecurityAction::ChangeMode => {}
+        }
+    }
+
+    /// Swaps the enrolled secret for `secret`, whose first code the enrolment
+    /// step has already checked.
+    ///
+    /// Mode 4 keeps a second copy in the credential store, and that one goes
+    /// first, as in `change_security_mode`. A failed vault write puts the old
+    /// entry back, so the two copies never disagree about which code works.
+    fn replace_authenticator(&mut self, secret: &Zeroizing<String>) {
+        let strings = self.lang.strings();
+        let AppState::Unlocked(u) = &mut self.state else {
+            return;
+        };
+        let previous_totp = u.config.totp.clone();
+        let fresh = TotpConfig {
+            secret_base32: Secret::from(secret),
+            // Changing a secret the mode does not use must not switch it on.
+            enabled: previous_totp.as_ref().is_none_or(|t| t.enabled),
+        };
+        let in_device_entry = fresh.enabled && keyslot::has(&u.slots, SLOT_DEVICE);
+
+        let result = (|| -> Result<()> {
+            // `None` here is a machine whose entry was lost while the vault was
+            // open; the next password unlock enrols it from the vault's copy.
+            let entry = if in_device_entry {
+                let store = self.store.device_store()?;
+                store.read()?.map(|state| (store, state))
+            } else {
+                None
+            };
+            if let Some((store, previous)) = &entry {
+                let mut state = previous.clone();
+                state.totp_secret = Some(fresh.secret_base32.clone());
+                // Both count codes of the old secret.
+                state.replay_step = 0;
+                state.failed_attempts = 0;
+                store.write(&state)?;
+            }
+
+            u.config.totp = Some(fresh);
+            self.store.save(&u.config, &u.master_key, &u.slots).inspect_err(|_| {
+                if let Some((store, previous)) = &entry {
+                    store.restore(Some(previous));
+                }
+            })
+        })();
+
+        if result.is_err() {
+            u.config.totp = previous_totp;
+        }
+        self.report_authenticator(result, strings.status_authenticator_changed);
+    }
+
+    /// Takes a stored, unused authenticator off the vault for good.
+    fn erase_authenticator(&mut self) {
+        let strings = self.lang.strings();
+        let AppState::Unlocked(u) = &mut self.state else {
+            return;
+        };
+        // The tab does not offer it either. Erasing one in use would leave mode
+        // 4's entry asking for codes of a secret the vault no longer has.
+        if u.config.active_totp().is_some() {
+            return;
+        }
+        let previous = u.config.totp.take();
+        let result = self.store.save(&u.config, &u.master_key, &u.slots);
+        if result.is_err() {
+            u.config.totp = previous;
+        }
+        self.report_authenticator(result, strings.status_authenticator_erased);
+    }
+
+    /// Back to the Security tab's overview, with how it went.
+    fn report_authenticator(&mut self, result: Result<()>, done: &str) {
+        let strings = self.lang.strings();
+        let auth_mode = self.current_auth_mode();
+        self.with_unlocked(|u| {
+            let stored = Self::stored_credentials(&u.slots, &u.config);
+            if let Screen::Settings(settings) = &mut u.screen {
+                settings.set_auth_mode(auth_mode, stored);
+                match result {
+                    Ok(()) => settings.info = Some(done.to_string()),
+                    Err(e) => settings.error = Some(format!("{}{e}", strings.save_error_prefix)),
+                }
+            }
+        });
+    }
+
     pub(crate) fn verify_totp_prompt(&mut self, code: &str) {
         let strings = self.lang.strings();
         let AppState::Unlocked(u) = &mut self.state else {
             return;
         };
-        let Some(totp_config) = &u.config.totp else {
+        let Some(totp_config) = u.config.active_totp() else {
             u.screen = Screen::MainMenu(MainMenuState::new());
             return;
         };
@@ -2319,7 +2495,7 @@ impl App {
         // Measured before anything is opened, so a frame with no room for a
         // shell costs the user a status message rather than a connection they
         // then have to tear down.
-        let Some((cols, rows)) = pane_viewport(terminal, false, strings) else {
+        let Some((cols, rows)) = pane_viewport(terminal, strings) else {
             self.set_status(strings.session_pane_too_small.to_string());
             return Ok(());
         };
@@ -2388,7 +2564,8 @@ impl App {
                         // The same long-lived tick the shell's loop polls on,
                         // and the same key handling — but the bytes are
                         // dropped: there is no shell to send them to yet, and
-                        // the footer says so. Only the detach is acted on.
+                        // the footer says so. Only the detach and looking back
+                        // are acted on.
                         _ = tick.tick() => {
                             let now = Instant::now();
                             let mut discarded = Vec::new();
@@ -2514,7 +2691,7 @@ impl App {
                     // is counted in wrapped rows, so a width change can move
                     // the pane's height by more than the frame's changed. A
                     // signal would still have to re-derive it.
-                    if let Some(current) = pane_viewport(terminal, pane.alt_screen(), strings)
+                    if let Some(current) = pane_viewport(terminal, strings)
                         && current != size
                     {
                         size = current;
@@ -3222,8 +3399,8 @@ fn redraw_and_poll_cancel(
 fn cancel_requested() -> bool {
     let mut cancel = false;
     while event::poll(Duration::ZERO).unwrap_or(false) {
-        match event::read() {
-            Ok(Event::Key(key)) if key.kind == KeyEventKind::Press => {
+        match read_key() {
+            Ok(Some(key)) => {
                 let ctrl_c = key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL);
                 if key.code == KeyCode::Esc || ctrl_c {
                     cancel = true;
@@ -3241,7 +3418,7 @@ fn cancel_requested() -> bool {
 /// Asks about every file that would be replaced. Returns `false` if the user
 /// cancelled the whole transfer.
 ///
-/// A blocking `event::read()` is right here: the run loop is not running, and
+/// A blocking read is right here: the run loop is not running, and
 /// this is the one moment the flow genuinely has nothing to do but wait.
 fn resolve_conflicts(
     terminal: &mut TerminalGuard,
@@ -3267,12 +3444,9 @@ fn resolve_conflicts(
                         prompt.render(frame, area, strings);
                     });
 
-                    let Event::Key(key) = event::read().map_err(AppError::Io)? else {
+                    let Some(key) = read_key()? else {
                         continue;
                     };
-                    if key.kind != KeyEventKind::Press {
-                        continue;
-                    }
                     match prompt.handle_key(key) {
                         OverwriteChoice::None => continue,
                         OverwriteChoice::Cancel => return Ok(false),
@@ -3380,31 +3554,21 @@ fn connect_step(mode: ConnectMode, id: Uuid) -> NextStep {
 
 /// The PTY size for the frame as it is right now.
 ///
-/// Takes the terminal rather than a `Rect` because the pane's own footer is
-/// part of the arithmetic — it is what decides how many rows the frame's body
-/// has — and the footer changes with the alternate screen.
-fn pane_viewport(terminal: &TerminalGuard, alt_screen: bool, strings: &'static Strings) -> Option<(u16, u16)> {
+/// The pane's own footer is part of the arithmetic: it decides how many rows
+/// the frame's body has.
+fn pane_viewport(terminal: &TerminalGuard, strings: &'static Strings) -> Option<(u16, u16)> {
     let size = terminal.terminal.size().ok()?;
     let area = Rect { x: 0, y: 0, width: size.width, height: size.height };
-    session_pane::viewport(area, &session_pane::footer(false, alt_screen, strings))
+    session_pane::viewport(area, strings)
 }
 
-/// `draw_pane` for the phase before the shell exists — see
-/// `session_pane::script_footer` for why the footer is padded rather than
-/// simply shorter.
+/// `draw_pane` for the phase before the shell exists.
 fn draw_pane_running_script(terminal: &mut TerminalGuard, pane: &mut SessionPaneState, strings: &'static Strings) {
-    let _ = terminal.terminal.draw(|frame| {
-        let area = frame.area();
-        let footer = session_pane::script_footer(area.width, strings);
-        pane.render_screen(frame, area, footer, strings);
-    });
+    let _ = terminal.terminal.draw(|frame| pane.render_screen(frame, frame.area(), pane.footer(true), strings));
 }
 
 fn draw_pane(terminal: &mut TerminalGuard, pane: &mut SessionPaneState, strings: &'static Strings) {
-    let _ = terminal.terminal.draw(|frame| {
-        let footer = session_pane::footer(pane.prefix_armed(), pane.alt_screen(), strings);
-        pane.render_screen(frame, frame.area(), footer, strings);
-    });
+    let _ = terminal.terminal.draw(|frame| pane.render_screen(frame, frame.area(), pane.footer(false), strings));
 }
 
 /// Folds one outcome into the write buffer. Returns whether it was a detach.
@@ -3428,8 +3592,8 @@ fn collect_pane_bytes(outcome: PaneOutcome, out: &mut Vec<u8>) -> bool {
 fn poll_pane_keys(pane: &mut SessionPaneState, now: Instant, out: &mut Vec<u8>) -> bool {
     let mut detach = false;
     while event::poll(Duration::ZERO).unwrap_or(false) {
-        match event::read() {
-            Ok(Event::Key(key)) if key.kind == KeyEventKind::Press => {
+        match read_key() {
+            Ok(Some(key)) => {
                 detach |= collect_pane_bytes(pane.handle_key(key, now), out);
             }
             Ok(_) => {}
@@ -3471,8 +3635,8 @@ fn is_cancel_key(key: KeyEvent) -> bool {
 fn poll_run_keys(run_state: &mut ScriptRunState) -> bool {
     let mut cancel = false;
     while event::poll(Duration::ZERO).unwrap_or(false) {
-        match event::read() {
-            Ok(Event::Key(key)) if key.kind == KeyEventKind::Press => {
+        match read_key() {
+            Ok(Some(key)) => {
                 if is_cancel_key(key) {
                     cancel = true;
                 } else {
