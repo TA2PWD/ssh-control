@@ -97,7 +97,7 @@ from a service manager.
 | Step editor | `←`/`→` change condition · `Ctrl+↑`/`Ctrl+↓` reorder · `Esc` cancel |
 | Run log | `↑`/`↓` `PgUp`/`PgDn` `Home` scroll · `End` follow the tail |
 | File browser | `Tab` switch pane · `Enter` open · `Backspace` up · `Space` mark · `t` transfer · `r` refresh · `.` hidden files · `Esc` back |
-| Session pane | `Ctrl+B` `d` detach · `Ctrl+B` `Ctrl+B` send a literal `Ctrl+B` · `Esc` `Esc` quick detach (off inside full-screen programs like vim) · every other key goes to the remote shell |
+| Session pane | `Ctrl+B` `d` detach · `Ctrl+B` `[` scroll back (`↑`/`↓` `PgUp`/`PgDn` `Home`/`End`, `Esc` or `q` to return) · `Ctrl+B` `Ctrl+B` send a literal `Ctrl+B` · `Esc` `Esc` quick detach (off inside full-screen programs like vim) · every other key goes to the remote shell |
 | Settings | `←`/`→` switch tab · `Esc` back |
 | Anywhere | `F2` keybindings, and `?` on the lists and the run log |
 

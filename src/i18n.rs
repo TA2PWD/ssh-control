@@ -385,7 +385,11 @@ pub struct Strings {
     pub session_pane_hint: &'static str,
     pub session_pane_hint_alt_screen: &'static str,
     pub session_pane_hint_script: &'static str,
+    /// While looking back over the scrollback, when no key is sent.
+    pub session_pane_hint_scroll: &'static str,
     pub session_pane_prefix_hint: &'static str,
+    /// Without the scrollback, which a full-screen program does not have.
+    pub session_pane_prefix_hint_alt_screen: &'static str,
     pub session_pane_too_small: &'static str,
 
     // Port forwarding
@@ -668,10 +672,12 @@ pub static EN: Strings = Strings {
     // Session pane
     session_pane_title_prefix: "Session: ",
     session_pane_screen: "Session",
-    session_pane_hint: "Ctrl+B d: detach  Ctrl+B Ctrl+B: send Ctrl+B  Esc Esc: quick detach  every other key goes to the remote shell",
+    session_pane_hint: "Ctrl+B d: detach  Ctrl+B [: scroll back  Ctrl+B Ctrl+B: send Ctrl+B  Esc Esc: quick detach  every other key goes to the remote shell",
     session_pane_hint_alt_screen: "Ctrl+B d: detach  Ctrl+B Ctrl+B: send Ctrl+B  every other key goes to the remote shell",
-    session_pane_hint_script: "Ctrl+B d: detach  the on-connect script is running — every other key waits for the shell",
-    session_pane_prefix_hint: "Ctrl+B —  d: detach  Ctrl+B: send it literally  Esc: cancel",
+    session_pane_hint_script: "Ctrl+B d: detach  Ctrl+B [: scroll back  the on-connect script is running — every other key waits for the shell",
+    session_pane_hint_scroll: "Scrolled back, keys are not sent  ↑/↓ PgUp/PgDn Home/End: scroll  Esc/q: back to the shell  Ctrl+B d: detach",
+    session_pane_prefix_hint: "Ctrl+B —  d: detach  [: scroll back  Ctrl+B: send it literally  Esc: cancel",
+    session_pane_prefix_hint_alt_screen: "Ctrl+B —  d: detach  Ctrl+B: send it literally  Esc: cancel",
     session_pane_too_small: "This window is too small to run a session in a pane",
 
     forwards_title: " Port forwards ",
@@ -952,10 +958,12 @@ pub static TR: Strings = Strings {
     // Session pane
     session_pane_title_prefix: "Oturum: ",
     session_pane_screen: "Oturum",
-    session_pane_hint: "Ctrl+B d: ayrıl  Ctrl+B Ctrl+B: Ctrl+B gönder  Esc Esc: hızlı ayrıl  diğer her tuş uzak kabuğa gider",
+    session_pane_hint: "Ctrl+B d: ayrıl  Ctrl+B [: geri kaydır  Ctrl+B Ctrl+B: Ctrl+B gönder  Esc Esc: hızlı ayrıl  diğer her tuş uzak kabuğa gider",
     session_pane_hint_alt_screen: "Ctrl+B d: ayrıl  Ctrl+B Ctrl+B: Ctrl+B gönder  diğer her tuş uzak kabuğa gider",
-    session_pane_hint_script: "Ctrl+B d: ayrıl  bağlantı betiği çalışıyor — diğer her tuş kabuğu bekler",
-    session_pane_prefix_hint: "Ctrl+B —  d: ayrıl  Ctrl+B: olduğu gibi gönder  Esc: vazgeç",
+    session_pane_hint_script: "Ctrl+B d: ayrıl  Ctrl+B [: geri kaydır  bağlantı betiği çalışıyor — diğer her tuş kabuğu bekler",
+    session_pane_hint_scroll: "Geri kaydırıldı, tuşlar gönderilmiyor  ↑/↓ PgUp/PgDn Home/End: kaydır  Esc/q: kabuğa dön  Ctrl+B d: ayrıl",
+    session_pane_prefix_hint: "Ctrl+B —  d: ayrıl  [: geri kaydır  Ctrl+B: olduğu gibi gönder  Esc: vazgeç",
+    session_pane_prefix_hint_alt_screen: "Ctrl+B —  d: ayrıl  Ctrl+B: olduğu gibi gönder  Esc: vazgeç",
     session_pane_too_small: "Bu pencere bir oturumu bölmede çalıştırmak için fazla küçük",
 
     forwards_title: " Port yönlendirme ",
@@ -1236,10 +1244,12 @@ pub static ES: Strings = Strings {
     // Session pane
     session_pane_title_prefix: "Sesión: ",
     session_pane_screen: "Sesión",
-    session_pane_hint: "Ctrl+B d: separar  Ctrl+B Ctrl+B: enviar Ctrl+B  Esc Esc: separar rápido  las demás teclas van al shell remoto",
+    session_pane_hint: "Ctrl+B d: separar  Ctrl+B [: ver lo anterior  Ctrl+B Ctrl+B: enviar Ctrl+B  Esc Esc: separar rápido  las demás teclas van al shell remoto",
     session_pane_hint_alt_screen: "Ctrl+B d: separar  Ctrl+B Ctrl+B: enviar Ctrl+B  las demás teclas van al shell remoto",
-    session_pane_hint_script: "Ctrl+B d: separar  el script de conexión está en marcha — las demás teclas esperan al shell",
-    session_pane_prefix_hint: "Ctrl+B —  d: separar  Ctrl+B: enviarlo literalmente  Esc: cancelar",
+    session_pane_hint_script: "Ctrl+B d: separar  Ctrl+B [: ver lo anterior  el script de conexión está en marcha — las demás teclas esperan al shell",
+    session_pane_hint_scroll: "Viendo lo anterior, las teclas no se envían  ↑/↓ RePág/AvPág Inicio/Fin: desplazar  Esc/q: volver al shell  Ctrl+B d: separar",
+    session_pane_prefix_hint: "Ctrl+B —  d: separar  [: ver lo anterior  Ctrl+B: enviarlo literalmente  Esc: cancelar",
+    session_pane_prefix_hint_alt_screen: "Ctrl+B —  d: separar  Ctrl+B: enviarlo literalmente  Esc: cancelar",
     session_pane_too_small: "Esta ventana es demasiado pequeña para una sesión en panel",
 
     forwards_title: " Reenvío de puertos ",
@@ -1520,10 +1530,12 @@ pub static RU: Strings = Strings {
     // Session pane
     session_pane_title_prefix: "Сеанс: ",
     session_pane_screen: "Сеанс",
-    session_pane_hint: "Ctrl+B d: отсоединиться  Ctrl+B Ctrl+B: отправить Ctrl+B  Esc Esc: быстрое отсоединение  все остальные клавиши идут в удалённую оболочку",
+    session_pane_hint: "Ctrl+B d: отсоединиться  Ctrl+B [: прокрутка назад  Ctrl+B Ctrl+B: отправить Ctrl+B  Esc Esc: быстрое отсоединение  все остальные клавиши идут в удалённую оболочку",
     session_pane_hint_alt_screen: "Ctrl+B d: отсоединиться  Ctrl+B Ctrl+B: отправить Ctrl+B  все остальные клавиши идут в удалённую оболочку",
-    session_pane_hint_script: "Ctrl+B d: отсоединиться  выполняется скрипт подключения — остальные клавиши ждут оболочку",
-    session_pane_prefix_hint: "Ctrl+B —  d: отсоединиться  Ctrl+B: отправить как есть  Esc: отмена",
+    session_pane_hint_script: "Ctrl+B d: отсоединиться  Ctrl+B [: прокрутка назад  выполняется скрипт подключения — остальные клавиши ждут оболочку",
+    session_pane_hint_scroll: "Прокручено назад, клавиши не отправляются  ↑/↓ PgUp/PgDn Home/End: прокрутка  Esc/q: вернуться в оболочку  Ctrl+B d: отсоединиться",
+    session_pane_prefix_hint: "Ctrl+B —  d: отсоединиться  [: прокрутка назад  Ctrl+B: отправить как есть  Esc: отмена",
+    session_pane_prefix_hint_alt_screen: "Ctrl+B —  d: отсоединиться  Ctrl+B: отправить как есть  Esc: отмена",
     session_pane_too_small: "Это окно слишком мало для сеанса в панели",
     forwards_title: " Проброс портов ",
     forwards_hint: "a: добавить  e: изменить  пробел: вкл/выкл  d: удалить  Esc: назад  ?: справка",

@@ -2488,7 +2488,7 @@ impl App {
         // Measured before anything is opened, so a frame with no room for a
         // shell costs the user a status message rather than a connection they
         // then have to tear down.
-        let Some((cols, rows)) = pane_viewport(terminal, false, strings) else {
+        let Some((cols, rows)) = pane_viewport(terminal, strings) else {
             self.set_status(strings.session_pane_too_small.to_string());
             return Ok(());
         };
@@ -2557,7 +2557,8 @@ impl App {
                         // The same long-lived tick the shell's loop polls on,
                         // and the same key handling — but the bytes are
                         // dropped: there is no shell to send them to yet, and
-                        // the footer says so. Only the detach is acted on.
+                        // the footer says so. Only the detach and looking back
+                        // are acted on.
                         _ = tick.tick() => {
                             let now = Instant::now();
                             let mut discarded = Vec::new();
@@ -2683,7 +2684,7 @@ impl App {
                     // is counted in wrapped rows, so a width change can move
                     // the pane's height by more than the frame's changed. A
                     // signal would still have to re-derive it.
-                    if let Some(current) = pane_viewport(terminal, pane.alt_screen(), strings)
+                    if let Some(current) = pane_viewport(terminal, strings)
                         && current != size
                     {
                         size = current;
@@ -3549,31 +3550,21 @@ fn connect_step(mode: ConnectMode, id: Uuid) -> NextStep {
 
 /// The PTY size for the frame as it is right now.
 ///
-/// Takes the terminal rather than a `Rect` because the pane's own footer is
-/// part of the arithmetic — it is what decides how many rows the frame's body
-/// has — and the footer changes with the alternate screen.
-fn pane_viewport(terminal: &TerminalGuard, alt_screen: bool, strings: &'static Strings) -> Option<(u16, u16)> {
+/// The pane's own footer is part of the arithmetic: it decides how many rows
+/// the frame's body has.
+fn pane_viewport(terminal: &TerminalGuard, strings: &'static Strings) -> Option<(u16, u16)> {
     let size = terminal.terminal.size().ok()?;
     let area = Rect { x: 0, y: 0, width: size.width, height: size.height };
-    session_pane::viewport(area, &session_pane::footer(false, alt_screen, strings))
+    session_pane::viewport(area, strings)
 }
 
-/// `draw_pane` for the phase before the shell exists — see
-/// `session_pane::script_footer` for why the footer is padded rather than
-/// simply shorter.
+/// `draw_pane` for the phase before the shell exists.
 fn draw_pane_running_script(terminal: &mut TerminalGuard, pane: &mut SessionPaneState, strings: &'static Strings) {
-    let _ = terminal.terminal.draw(|frame| {
-        let area = frame.area();
-        let footer = session_pane::script_footer(area.width, strings);
-        pane.render_screen(frame, area, footer, strings);
-    });
+    let _ = terminal.terminal.draw(|frame| pane.render_screen(frame, frame.area(), pane.footer(true), strings));
 }
 
 fn draw_pane(terminal: &mut TerminalGuard, pane: &mut SessionPaneState, strings: &'static Strings) {
-    let _ = terminal.terminal.draw(|frame| {
-        let footer = session_pane::footer(pane.prefix_armed(), pane.alt_screen(), strings);
-        pane.render_screen(frame, frame.area(), footer, strings);
-    });
+    let _ = terminal.terminal.draw(|frame| pane.render_screen(frame, frame.area(), pane.footer(false), strings));
 }
 
 /// Folds one outcome into the write buffer. Returns whether it was a detach.

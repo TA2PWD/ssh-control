@@ -14,6 +14,7 @@ use std::time::Duration;
 
 use alacritty_terminal::Term;
 use alacritty_terminal::event::VoidListener;
+pub use alacritty_terminal::grid::Scroll;
 use alacritty_terminal::grid::{Dimensions, Grid};
 use alacritty_terminal::index::{Column, Line};
 use alacritty_terminal::term::cell::{Cell, Flags};
@@ -82,6 +83,14 @@ impl Emulator {
     fn take_grid(&mut self) -> Grid<Cell> {
         let blank = Grid::new(self.term.screen_lines(), self.term.columns(), 0);
         std::mem::replace(self.term.grid_mut(), blank)
+    }
+
+    /// Moves the view over the scrollback.
+    ///
+    /// Anywhere but at the bottom the grid holds the view on the rows it is
+    /// showing while new ones arrive; at the bottom it follows them.
+    pub fn scroll(&mut self, to: Scroll) {
+        self.term.scroll_display(to);
     }
 
     pub fn alternate_screen(&self) -> bool {
@@ -348,6 +357,8 @@ mod tests {
             }
             for (cols, rows) in [(0, 0), (80, 24), (1, 1), (3, 9), (200, 2), (2, 50), (40, 10)] {
                 emulator.resize(cols, rows);
+                self::rows(&emulator, cols.max(1), rows.max(1));
+                emulator.scroll(Scroll::Delta(7));
                 self::rows(&emulator, cols.max(1), rows.max(1));
                 emulator.feed("x\u{4e2d}".as_bytes());
             }
