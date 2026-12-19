@@ -38,7 +38,7 @@ use crate::config::{AuthMethod, ForwardRule};
 use crate::tui::scripts_list::{ScriptsListAction, ScriptsListState};
 use crate::tui::server_form::{FormMode, FormOutcome, ServerFormData, ServerFormState};
 use crate::tui::session_pane::{self, PaneOutcome, SessionPaneState};
-use crate::tui::settings::{SettingsOutcome, SettingsState};
+use crate::tui::settings::{SecurityAction, SettingsOutcome, SettingsState};
 use crate::tui::setup::{SetupOutcome, SetupState, StoredCredentials};
 use crate::tui::theme::{self, Theme};
 use crate::tui::totp_prompt::{TotpPromptOutcome, TotpPromptState};
@@ -181,6 +181,8 @@ pub(crate) enum NextStep {
     SettingsConnectModeSelected(ConnectMode),
     SettingsChangePassword { current: Zeroizing<String>, new: Zeroizing<String> },
     ChangeSecurityMode { mode: AuthMode, password: Option<Zeroizing<String>>, totp_secret: Option<Zeroizing<String>> },
+    AuthenticatorPassword { action: SecurityAction, password: Zeroizing<String> },
+    ReplaceAuthenticator(Zeroizing<String>),
     TotpPromptSubmit(String),
     TotpPromptCancel,
     GoScripts(Uuid),
@@ -1125,6 +1127,10 @@ impl App {
                     SettingsOutcome::ChangeSecurityMode { mode, password, totp_secret } => {
                         NextStep::ChangeSecurityMode { mode, password, totp_secret }
                     }
+                    SettingsOutcome::AuthenticatorPassword { action, password } => {
+                        NextStep::AuthenticatorPassword { action, password }
+                    }
+                    SettingsOutcome::ReplaceAuthenticator(secret) => NextStep::ReplaceAuthenticator(secret),
                 },
                 Screen::TotpPrompt(state) => match state.handle_key(key) {
                     TotpPromptOutcome::None => NextStep::None,
@@ -1321,6 +1327,8 @@ impl App {
             NextStep::ChangeSecurityMode { mode, password, totp_secret } => {
                 self.change_security_mode(mode, password.as_ref().map(|p| p.as_str()), totp_secret)
             }
+            NextStep::AuthenticatorPassword { action, password } => self.authenticator_action(action, &password),
+            NextStep::ReplaceAuthenticator(secret) => self.replace_authenticator(&secret),
             NextStep::TotpPromptSubmit(code) => self.verify_totp_prompt(&code),
             NextStep::TotpPromptCancel => self.state = self.locked_state(),
             // The six that await with a terminal go back to `handle_unlocked_key`.
@@ -1930,6 +1938,15 @@ impl App {
         Ok(())
     }
 
+    /// Whether `password` is the vault's master password.
+    ///
+    /// Unwrapping the password slot *is* the check: the AES-GCM tag decides, so
+    /// there is no key comparison here to leak a timing signal, and no verifier
+    /// field that would double as a cheaper offline brute-force oracle.
+    fn password_opens(slots: &[Slot], password: &str) -> bool {
+        keyslot::find(slots, SLOT_PASSWORD).is_some_and(|slot| keyslot::unwrap_password(slot, password).is_ok())
+    }
+
     /// Re-verifies `current` against the held key (same salt/params) before
     /// re-encrypting the whole config under a freshly-derived key from `new`
     /// with a brand-new random salt.
@@ -1942,15 +1959,7 @@ impl App {
             return Ok(());
         };
 
-        // Unwrapping the password slot *is* the check that `current` is right:
-        // the AES-GCM tag decides, so there is no key comparison here to leak a
-        // timing signal, and no verifier field that would double as a cheaper
-        // offline brute-force oracle.
-        let wrong_password = match keyslot::find(&u.slots, SLOT_PASSWORD) {
-            Some(slot) => keyslot::unwrap_password(slot, current).is_err(),
-            None => true,
-        };
-        if wrong_password {
+        if !Self::password_opens(&u.slots, current) {
             settings.error = Some(strings.err_current_password_wrong.to_string());
             return Ok(());
         }
@@ -2157,6 +2166,113 @@ impl App {
                 }
             }
         }
+    }
+
+    /// The password gate in front of both authenticator actions.
+    fn authenticator_action(&mut self, action: SecurityAction, password: &str) {
+        let strings = self.lang.strings();
+        let AppState::Unlocked(u) = &mut self.state else {
+            return;
+        };
+        let Screen::Settings(settings) = &mut u.screen else {
+            return;
+        };
+        if !Self::password_opens(&u.slots, password) {
+            settings.error = Some(strings.err_current_password_wrong.to_string());
+            return;
+        }
+        match action {
+            SecurityAction::ChangeAuthenticator => settings.begin_authenticator_enrolment(),
+            SecurityAction::EraseAuthenticator => self.erase_authenticator(),
+            // Not gated: the wizard collects what a mode change needs.
+            SecurityAction::ChangeMode => {}
+        }
+    }
+
+    /// Swaps the enrolled secret for `secret`, whose first code the enrolment
+    /// step has already checked.
+    ///
+    /// Mode 4 keeps a second copy in the credential store, and that one goes
+    /// first, as in `change_security_mode`. A failed vault write puts the old
+    /// entry back, so the two copies never disagree about which code works.
+    fn replace_authenticator(&mut self, secret: &Zeroizing<String>) {
+        let strings = self.lang.strings();
+        let AppState::Unlocked(u) = &mut self.state else {
+            return;
+        };
+        let previous_totp = u.config.totp.clone();
+        let fresh = TotpConfig {
+            secret_base32: Secret::from(secret),
+            // Changing a secret the mode does not use must not switch it on.
+            enabled: previous_totp.as_ref().is_none_or(|t| t.enabled),
+        };
+        let in_device_entry = fresh.enabled && keyslot::has(&u.slots, SLOT_DEVICE);
+
+        let result = (|| -> Result<()> {
+            // `None` here is a machine whose entry was lost while the vault was
+            // open; the next password unlock enrols it from the vault's copy.
+            let entry = if in_device_entry {
+                let store = self.store.device_store()?;
+                store.read()?.map(|state| (store, state))
+            } else {
+                None
+            };
+            if let Some((store, previous)) = &entry {
+                let mut state = previous.clone();
+                state.totp_secret = Some(fresh.secret_base32.clone());
+                // Both count codes of the old secret.
+                state.replay_step = 0;
+                state.failed_attempts = 0;
+                store.write(&state)?;
+            }
+
+            u.config.totp = Some(fresh);
+            self.store.save(&u.config, &u.master_key, &u.slots).inspect_err(|_| {
+                if let Some((store, previous)) = &entry {
+                    store.restore(Some(previous));
+                }
+            })
+        })();
+
+        if result.is_err() {
+            u.config.totp = previous_totp;
+        }
+        self.report_authenticator(result, strings.status_authenticator_changed);
+    }
+
+    /// Takes a stored, unused authenticator off the vault for good.
+    fn erase_authenticator(&mut self) {
+        let strings = self.lang.strings();
+        let AppState::Unlocked(u) = &mut self.state else {
+            return;
+        };
+        // The tab does not offer it either. Erasing one in use would leave mode
+        // 4's entry asking for codes of a secret the vault no longer has.
+        if u.config.active_totp().is_some() {
+            return;
+        }
+        let previous = u.config.totp.take();
+        let result = self.store.save(&u.config, &u.master_key, &u.slots);
+        if result.is_err() {
+            u.config.totp = previous;
+        }
+        self.report_authenticator(result, strings.status_authenticator_erased);
+    }
+
+    /// Back to the Security tab's overview, with how it went.
+    fn report_authenticator(&mut self, result: Result<()>, done: &str) {
+        let strings = self.lang.strings();
+        let auth_mode = self.current_auth_mode();
+        self.with_unlocked(|u| {
+            let stored = Self::stored_credentials(&u.slots, &u.config);
+            if let Screen::Settings(settings) = &mut u.screen {
+                settings.set_auth_mode(auth_mode, stored);
+                match result {
+                    Ok(()) => settings.info = Some(done.to_string()),
+                    Err(e) => settings.error = Some(format!("{}{e}", strings.save_error_prefix)),
+                }
+            }
+        });
     }
 
     pub(crate) fn verify_totp_prompt(&mut self, code: &str) {

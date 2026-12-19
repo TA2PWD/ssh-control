@@ -226,6 +226,11 @@ stops using is switched off, not erased. In mode 1 a stored master password
 still opens the vault, and the authenticator secret is still inside it. The
 Security tab lists both as `stored, not asked for in this mode`.
 
+**Replacing a lost authenticator.** `F1` → Security → Change authenticator asks
+for the master password, shows a new secret, and commits it only once you have
+typed its first code; from then on the old one is refused. Once no mode is using
+the authenticator, the same tab can erase it from the vault outright.
+
 **When mode 4 asks for the password.** When this machine has no credential-store
 entry for the vault, after five wrong codes in a row, when a code is reused, and
 once every 30 days so the password does not quietly rot in your memory.

@@ -66,6 +66,28 @@ enum PwField {
 const PW_FIELDS: [PwField; 3] = [PwField::Current, PwField::New, PwField::Confirm];
 
 
+/// What the Security tab can do. Which of them are offered depends on what the
+/// vault holds — see `SettingsState::security_actions`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SecurityAction {
+    ChangeMode,
+    ChangeAuthenticator,
+    EraseAuthenticator,
+}
+
+/// Where the Security tab is once an action has been picked.
+enum SecurityFlow {
+    /// The mode-change wizard. It is the same flow as first-run setup — there
+    /// is no second implementation of "choose a mode and collect what it
+    /// needs".
+    Mode(SetupState),
+    /// Waiting for the master password, which both authenticator actions are
+    /// gated on.
+    Password { action: SecurityAction, password: Zeroizing<String> },
+    /// The password was right; the wizard's enrolment step, on its own.
+    Enrol(SetupState),
+}
+
 /// F1 settings screen: a right-hand sidebar lists tabs (Language, Master
 /// Password, Two-Factor); the main area to its left shows the selected tab's
 /// content.
@@ -97,10 +119,8 @@ pub struct SettingsState {
     /// Whether this machine can back the modes that need an OS credential
     /// store. Captured when the screen opens rather than probed per keystroke.
     credential_store: bool,
-    /// The mode-change wizard, when it is on screen. It is the same flow as
-    /// first-run setup — there is no second implementation of "choose a mode
-    /// and collect what it needs".
-    security_setup: Option<SetupState>,
+    security_selected: usize,
+    security_flow: Option<SecurityFlow>,
 }
 
 pub enum SettingsOutcome {
@@ -117,6 +137,13 @@ pub enum SettingsOutcome {
     /// outcome covers every transition — the old per-transition variants were
     /// four ways of saying the same thing.
     ChangeSecurityMode { mode: AuthMode, password: Option<Zeroizing<String>>, totp_secret: Option<Zeroizing<String>> },
+    /// The master password for an authenticator action. Only the app can check
+    /// it; a right one for `ChangeAuthenticator` comes back as
+    /// `SettingsState::begin_authenticator_enrolment`.
+    AuthenticatorPassword { action: SecurityAction, password: Zeroizing<String> },
+    /// A new secret whose first code has been proved. Reachable only past the
+    /// password check above.
+    ReplaceAuthenticator(Zeroizing<String>),
 }
 
 impl SettingsState {
@@ -127,7 +154,31 @@ impl SettingsState {
     pub fn set_auth_mode(&mut self, auth_mode: AuthMode, stored: StoredCredentials) {
         self.auth_mode = auth_mode;
         self.stored = stored;
-        self.security_setup = None;
+        self.security_flow = None;
+        // The list of actions just changed under the selection.
+        self.security_selected = 0;
+    }
+
+    /// The password was right: on to the new secret.
+    pub fn begin_authenticator_enrolment(&mut self) {
+        self.security_flow = Some(SecurityFlow::Enrol(SetupState::enrol_authenticator(self.auth_mode)));
+    }
+
+    fn authenticator_in_use(&self) -> bool {
+        matches!(self.auth_mode, AuthMode::PasswordTotp | AuthMode::TotpDaily)
+    }
+
+    /// Erasing is offered only while the mode does not use the authenticator.
+    /// Doing it in modes 3 and 4 would be a mode change in disguise.
+    fn security_actions(&self) -> Vec<SecurityAction> {
+        let mut actions = vec![SecurityAction::ChangeMode];
+        if self.stored.authenticator {
+            actions.push(SecurityAction::ChangeAuthenticator);
+            if !self.authenticator_in_use() {
+                actions.push(SecurityAction::EraseAuthenticator);
+            }
+        }
+        actions
     }
 
     pub fn new(
@@ -180,21 +231,22 @@ impl SettingsState {
             auth_mode,
             stored,
             credential_store,
-            security_setup: None,
+            security_selected: 0,
+            security_flow: None,
         }
     }
 
     pub fn handle_key(&mut self, key: KeyEvent, strings: &Strings) -> SettingsOutcome {
         match key.code {
-            KeyCode::Esc if self.tab == Tab::Security && self.security_setup.is_some() => {
-                self.security_setup = None;
+            KeyCode::Esc if self.tab == Tab::Security && self.security_flow.is_some() => {
+                self.security_flow = None;
                 self.error = None;
                 self.info = None;
                 return SettingsOutcome::None;
             }
             KeyCode::Esc => return SettingsOutcome::Close,
             KeyCode::Left | KeyCode::Right
-                if !(self.tab == Tab::Security && self.security_setup.is_some()) =>
+                if !(self.tab == Tab::Security && self.security_flow.is_some()) =>
             {
                 self.tab = match self.tab {
                     Tab::Language => Tab::Theme,
@@ -369,28 +421,65 @@ impl SettingsState {
     }
 
 
-    /// The Security tab is a one-line summary plus a single action, because
-    /// every mode change goes through the same wizard the first run uses.
+    /// The Security tab is a summary and a short list of actions, each of which
+    /// takes the tab over until it is done. `Esc` inside one never gets here:
+    /// `handle_key` backs out of the flow first.
     fn handle_security_key(&mut self, key: KeyEvent, strings: &Strings) -> SettingsOutcome {
-        if let Some(setup) = &mut self.security_setup {
-            return match setup.handle_key(key, strings) {
-                SetupOutcome::None => SettingsOutcome::None,
-                // Esc inside the wizard backs out of it, not out of settings.
-                SetupOutcome::Quit => {
-                    self.security_setup = None;
-                    SettingsOutcome::None
-                }
+        match &mut self.security_flow {
+            Some(SecurityFlow::Mode(setup)) => match setup.handle_key(key, strings) {
                 SetupOutcome::Create { mode, password, totp_secret } => {
-                    self.security_setup = None;
+                    self.security_flow = None;
                     SettingsOutcome::ChangeSecurityMode { mode, password, totp_secret }
                 }
-            };
+                SetupOutcome::None | SetupOutcome::Quit => SettingsOutcome::None,
+            },
+            Some(SecurityFlow::Enrol(setup)) => match setup.handle_key(key, strings) {
+                SetupOutcome::Create { totp_secret: Some(secret), .. } => {
+                    self.security_flow = None;
+                    SettingsOutcome::ReplaceAuthenticator(secret)
+                }
+                _ => SettingsOutcome::None,
+            },
+            Some(SecurityFlow::Password { action, password }) => {
+                self.error = None;
+                match key.code {
+                    // The flow stays where it is: a wrong password is retyped
+                    // here, under the error the app sets.
+                    KeyCode::Enter => SettingsOutcome::AuthenticatorPassword {
+                        action: *action,
+                        password: std::mem::replace(password, Zeroizing::new(String::new())),
+                    },
+                    KeyCode::Backspace => {
+                        password.pop();
+                        SettingsOutcome::None
+                    }
+                    KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        password.push(c);
+                        SettingsOutcome::None
+                    }
+                    _ => SettingsOutcome::None,
+                }
+            }
+            None => self.handle_security_overview_key(key),
         }
+    }
 
-        if key.code == KeyCode::Enter {
-            self.error = None;
-            self.info = None;
-            self.security_setup = Some(SetupState::new(self.credential_store).embedded(self.stored));
+    fn handle_security_overview_key(&mut self, key: KeyEvent) -> SettingsOutcome {
+        let actions = self.security_actions();
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => self.security_selected = self.security_selected.saturating_sub(1),
+            KeyCode::Down | KeyCode::Char('j') => self.security_selected = (self.security_selected + 1).min(actions.len() - 1),
+            KeyCode::Enter => {
+                self.error = None;
+                self.info = None;
+                self.security_flow = Some(match actions[self.security_selected] {
+                    SecurityAction::ChangeMode => {
+                        SecurityFlow::Mode(SetupState::new(self.credential_store).embedded(self.stored))
+                    }
+                    action => SecurityFlow::Password { action, password: Zeroizing::new(String::new()) },
+                });
+            }
+            _ => {}
         }
         SettingsOutcome::None
     }
@@ -566,10 +655,29 @@ impl SettingsState {
         frame.render_widget(Paragraph::new(lines).block(block), area);
     }
 
+    fn render_security_password(&self, frame: &mut Frame, area: Rect, action: SecurityAction, password: &str, strings: &Strings) {
+        let mut lines = Vec::new();
+        if action == SecurityAction::EraseAuthenticator {
+            lines.push(Line::from(Span::styled(strings.settings_erase_authenticator_note, Style::default().fg(theme::warning()))));
+            lines.push(Line::from(""));
+        }
+        lines.push(Line::from(format!("{}: {}_", strings.settings_current_password, mask(password))));
+        let focus_row = lines.len() - 1;
+        lines.push(Line::from(""));
+        lines.push(Line::from(match &self.error {
+            Some(err) => Span::styled(err.clone(), Style::default().fg(theme::error())),
+            None => Span::styled(strings.tf_verify_hint, Style::default().fg(theme::hint())),
+        }));
+        widgets::render_pane(frame, area, security_action_title(action, strings), lines, focus_row, strings.terminal_too_small);
+    }
+
     fn render_security_tab(&mut self, frame: &mut Frame, area: Rect, strings: &Strings) {
-        if let Some(setup) = &self.security_setup {
-            setup.render(frame, area, strings);
-            return;
+        match &self.security_flow {
+            Some(SecurityFlow::Mode(setup) | SecurityFlow::Enrol(setup)) => return setup.render(frame, area, strings),
+            Some(SecurityFlow::Password { action, password }) => {
+                return self.render_security_password(frame, area, *action, password, strings);
+            }
+            None => {}
         }
 
         let mut lines = vec![
@@ -581,7 +689,7 @@ impl SettingsState {
         // A mode that stops using a credential keeps it, so "off" must not
         // read as "gone": a stored password still opens the vault.
         let unused_password = self.stored.password && self.auth_mode == AuthMode::None;
-        let unused_authenticator = self.stored.authenticator && matches!(self.auth_mode, AuthMode::None | AuthMode::Password);
+        let unused_authenticator = self.stored.authenticator && !self.authenticator_in_use();
         for (unused, name) in [
             (unused_password, strings.settings_tab_password),
             (unused_authenticator, strings.setup_authenticator_step),
@@ -594,20 +702,32 @@ impl SettingsState {
             lines.push(Line::from(""));
         }
 
-        lines.push(Line::from(Span::styled(strings.settings_action_change_mode, Style::default().add_modifier(Modifier::REVERSED))));
+        for (i, action) in self.security_actions().into_iter().enumerate() {
+            let style = if i == self.security_selected { Style::default().add_modifier(Modifier::REVERSED) } else { Style::default() };
+            lines.push(Line::from(Span::styled(security_action_title(action, strings), style)));
+        }
 
         // A change that had nothing to ask is over in one keystroke; without
         // this neither its success nor its failure showed anywhere.
-        if let Some(err) = &self.error {
-            lines.push(Line::from(""));
-            lines.push(Line::from(Span::styled(err.clone(), Style::default().fg(theme::error()))));
+        lines.push(Line::from(""));
+        lines.push(Line::from(if let Some(err) = &self.error {
+            Span::styled(err.clone(), Style::default().fg(theme::error()))
         } else if let Some(info) = &self.info {
-            lines.push(Line::from(""));
-            lines.push(Line::from(Span::styled(info.clone(), Style::default().fg(theme::success()))));
-        }
+            Span::styled(info.clone(), Style::default().fg(theme::success()))
+        } else {
+            Span::styled(strings.settings_lang_hint, Style::default().fg(theme::hint()))
+        }));
 
         let block = widgets::panel(strings.settings_tab_security);
         frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }).block(block), area);
+    }
+}
+
+fn security_action_title(action: SecurityAction, strings: &Strings) -> &'static str {
+    match action {
+        SecurityAction::ChangeMode => strings.settings_action_change_mode,
+        SecurityAction::ChangeAuthenticator => strings.settings_action_change_authenticator,
+        SecurityAction::EraseAuthenticator => strings.settings_action_erase_authenticator,
     }
 }
 
@@ -617,6 +737,17 @@ fn native_name(lang: Lang) -> &'static str {
         Lang::Tr => "Türkçe",
         Lang::Es => "Español",
         Lang::Ru => "Русский",
+    }
+}
+
+#[cfg(test)]
+impl SettingsState {
+    /// The secret on the enrolment screen, for `app::tests` to prove.
+    pub(crate) fn enrolling_secret(&self) -> Option<&str> {
+        match &self.security_flow {
+            Some(SecurityFlow::Enrol(setup)) => Some(setup.pending_secret()),
+            _ => None,
+        }
     }
 }
 
@@ -707,7 +838,7 @@ mod tests {
             press(&mut s, KeyCode::Right);
         }
         press(&mut s, KeyCode::Enter);
-        assert!(s.security_setup.is_some(), "Enter opens the chooser");
+        assert!(matches!(s.security_flow, Some(SecurityFlow::Mode(_))), "Enter opens the chooser");
 
         let mut terminal = Terminal::new(TestBackend::new(width, 30)).expect("test backend");
         terminal.draw(|frame| s.render(frame, frame.area(), &EN)).expect("render");
@@ -722,6 +853,23 @@ mod tests {
         // filling the content rect rather than floating inside it.
         let border = rows.iter().find(|r| r.trim_end().ends_with('\u{256e}')).expect("a top border");
         assert!(border.ends_with('\u{256e}'), "{border:?}");
+    }
+
+    /// Erasing is how a kept authenticator really goes (#47). In modes 3 and 4
+    /// it is in use, and erasing it there would be a mode change in disguise.
+    #[test]
+    fn the_authenticator_actions_follow_what_the_vault_holds() {
+        use SecurityAction::*;
+        let actions = |mode, authenticator| {
+            let mut s = state();
+            s.set_auth_mode(mode, StoredCredentials { password: true, authenticator });
+            s.security_actions()
+        };
+        assert_eq!(actions(AuthMode::Password, false), [ChangeMode], "nothing to change or erase");
+        assert_eq!(actions(AuthMode::None, true), [ChangeMode, ChangeAuthenticator, EraseAuthenticator]);
+        assert_eq!(actions(AuthMode::Password, true), [ChangeMode, ChangeAuthenticator, EraseAuthenticator]);
+        assert_eq!(actions(AuthMode::PasswordTotp, true), [ChangeMode, ChangeAuthenticator]);
+        assert_eq!(actions(AuthMode::TotpDaily, true), [ChangeMode, ChangeAuthenticator]);
     }
 
     /// Switching a factor off keeps it (#46), and the tab has to say so: "off"

@@ -119,6 +119,21 @@ impl SetupState {
         self
     }
 
+    /// The enrolment step on its own, for replacing the authenticator of a vault
+    /// in `mode`. Ends in `Create` with a secret and no password.
+    pub fn enrol_authenticator(mode: AuthMode) -> Self {
+        let mut state = Self::new(true).embedded(StoredCredentials { password: true, authenticator: false });
+        state.mode = mode;
+        state.start_enrolment();
+        state
+    }
+
+    fn start_enrolment(&mut self) {
+        self.pending_secret = totp::generate_secret_base32();
+        self.code.clear();
+        self.step = Step::TotpEnroll;
+    }
+
     /// The block a step draws itself in: a pane inside Settings, a modal on
     /// its own before a vault exists.
     ///
@@ -265,9 +280,7 @@ impl SetupState {
     fn advance_from_password(&mut self) -> SetupOutcome {
         match self.mode {
             AuthMode::PasswordTotp | AuthMode::TotpDaily if !self.stored.authenticator => {
-                self.pending_secret = totp::generate_secret_base32();
-                self.code.clear();
-                self.step = Step::TotpEnroll;
+                self.start_enrolment();
                 SetupOutcome::None
             }
             _ => self.finish(),
@@ -553,6 +566,15 @@ pub fn render_cannot_open(frame: &mut Frame, area: Rect, title: &str, message: &
     let lines = vec![Line::from(Span::styled(message.to_string(), Style::default().fg(theme::warning())))];
     let body = chrome::locked_body(frame, area, title, None, strings);
     widgets::render_panel(frame, body, 70, title, lines, 0, strings.terminal_too_small);
+}
+
+#[cfg(test)]
+impl SetupState {
+    /// The secret on the enrolment screen, for tests outside this module that
+    /// have to type a live code for it.
+    pub(crate) fn pending_secret(&self) -> &str {
+        &self.pending_secret
+    }
 }
 
 #[cfg(test)]

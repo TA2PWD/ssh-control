@@ -800,6 +800,121 @@ fn re_enrolling_a_mode_one_vault_does_not_turn_it_into_mode_four() {
     assert_eq!(screen_name(&app), "MainMenu", "the next launch opens with no prompt again");
 }
 
+fn submit_authenticator_password(app: &mut App, action: SecurityAction, password: &str) {
+    app.apply_local_step(NextStep::AuthenticatorPassword { action, password: Zeroizing::new(password.to_string()) }).expect("step");
+}
+
+fn enrolling_secret(app: &App) -> Option<String> {
+    match &unlocked(app).screen {
+        Screen::Settings(settings) => settings.enrolling_secret().map(str::to_string),
+        _ => panic!("expected the settings screen"),
+    }
+}
+
+/// From the language tab, where Settings opens, to the Security tab.
+fn go_to_security_tab(app: &mut App) {
+    for _ in 0..3 {
+        press(app, KeyEvent::from(KeyCode::Right));
+    }
+}
+
+fn type_code(app: &mut App, code: &str) {
+    for c in code.chars() {
+        press(app, char_key(c));
+    }
+    press(app, KeyEvent::from(KeyCode::Enter));
+}
+
+/// Drives the whole change through the keyboard: the second action on the
+/// Security tab, the password, then the first code of whatever secret is on
+/// screen. Returns that secret.
+fn change_authenticator(app: &mut App) -> String {
+    go_to_security_tab(app);
+    press(app, KeyEvent::from(KeyCode::Down));
+    press(app, KeyEvent::from(KeyCode::Enter));
+    type_code(app, PASSWORD);
+    let secret = enrolling_secret(app).expect("the right password reaches the enrolment step");
+    type_code(app, &totp::current_code(&secret));
+    secret
+}
+
+fn vault_secret(app: &App) -> &str {
+    unlocked(app).config.totp.as_ref().expect("an authenticator").secret_base32.as_str()
+}
+
+/// Mode 4 has two copies of the secret and both have to move (#47): the entry
+/// is what the daily code is checked against, the vault's is what a new machine
+/// enrols from.
+#[test]
+fn changing_the_authenticator_replaces_both_copies_and_retires_the_old_code() {
+    let (dir, mut app) = two_factor_vault_in_settings();
+    switch_mode(&mut app, AuthMode::TotpDaily);
+    let fresh = change_authenticator(&mut app);
+    assert_eq!(settings_error(&app), None);
+    assert_ne!(fresh, SECRET);
+    assert_eq!(vault_secret(&app), fresh);
+    assert_eq!(app.current_auth_mode(), AuthMode::TotpDaily);
+
+    let mut app = relaunch(&dir, app);
+    app.try_totp_daily_unlock(&totp::current_code(SECRET));
+    assert_eq!(screen_name(&app), "LockedTotpDaily", "the old code is refused");
+    app.try_totp_daily_unlock(&totp::current_code(&fresh));
+    assert_eq!(screen_name(&app), "MainMenu");
+}
+
+#[test]
+fn a_failed_authenticator_change_leaves_the_old_secret_in_both_places() {
+    let (dir, mut app) = two_factor_vault_in_settings();
+    switch_mode(&mut app, AuthMode::TotpDaily);
+    block_saves(&dir);
+    change_authenticator(&mut app);
+    assert!(settings_error(&app).is_some(), "the blocked save has to be what failed");
+    assert_eq!(vault_secret(&app), SECRET);
+
+    let mut app = relaunch(&dir, app);
+    app.try_totp_daily_unlock(&totp::current_code(SECRET));
+    assert_eq!(screen_name(&app), "MainMenu", "the old code still opens it");
+}
+
+#[test]
+fn a_wrong_password_or_first_code_changes_nothing() {
+    let (_dir, mut app) = two_factor_vault_in_settings();
+    for action in [SecurityAction::ChangeAuthenticator, SecurityAction::EraseAuthenticator] {
+        submit_authenticator_password(&mut app, action, "not the password");
+        assert!(settings_error(&app).is_some());
+        assert_eq!(enrolling_secret(&app), None, "no new secret is shown either");
+    }
+
+    go_to_security_tab(&mut app);
+    submit_authenticator_password(&mut app, SecurityAction::ChangeAuthenticator, PASSWORD);
+    assert!(enrolling_secret(&app).is_some());
+    // Not a digit short and not a lucky guess: a live code for another secret.
+    type_code(&mut app, &totp::current_code(SECRET));
+    assert!(enrolling_secret(&app).is_some(), "still on the enrolment step");
+    assert_eq!(vault_secret(&app), SECRET);
+}
+
+/// Changing a secret the mode does not use must not switch it on, and erasing
+/// is refused while one is in use.
+#[test]
+fn an_unused_authenticator_stays_off_when_changed_and_can_be_erased() {
+    let (dir, mut app) = two_factor_vault_in_settings();
+    submit_authenticator_password(&mut app, SecurityAction::EraseAuthenticator, PASSWORD);
+    assert_eq!(vault_secret(&app), SECRET, "mode 3 is using it");
+
+    switch_mode(&mut app, AuthMode::Password);
+    let fresh = change_authenticator(&mut app);
+    assert_eq!(vault_secret(&app), fresh);
+    assert_eq!(app.current_auth_mode(), AuthMode::Password);
+
+    submit_authenticator_password(&mut app, SecurityAction::EraseAuthenticator, PASSWORD);
+    assert!(unlocked(&app).config.totp.is_none());
+
+    let mut app = relaunch(&dir, app);
+    type_password(&mut app, PASSWORD);
+    assert!(unlocked(&app).config.totp.is_none(), "and it is gone from the file");
+}
+
 #[test]
 fn the_idle_timer_locks_the_vault_and_says_so() {
     let (_dir, mut app) = password_vault(|_| {});
