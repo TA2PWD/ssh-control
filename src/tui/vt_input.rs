@@ -35,7 +35,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 /// `app_cursor` is DECCKM: with it set the cursor keys are `ESC O A` rather
 /// than `ESC [ A`, which is what a full-screen program that enabled it expects
 /// back. It is a parameter and not a global for the reason `ServerSort` is
-/// threaded per call — the caller reads it off the live `vt100::Screen`, so
+/// threaded per call — the caller reads it off the live `Emulator`, so
 /// there is nothing here to drift out of step with the remote, and the table
 /// tests can drive both halves.
 pub fn encode(key: KeyEvent, app_cursor: bool) -> Option<Vec<u8>> {

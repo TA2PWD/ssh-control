@@ -7,14 +7,14 @@
 //! of it instead, so the two modes are different things and both are kept —
 //! this one is for the small operations that are not worth losing the app for.
 //!
-//! Everything here is synchronous: a `vt100::Parser`, the key-prefix state
+//! Everything here is synchronous: an `Emulator`, the key-prefix state
 //! machine, and the rendering. Nothing awaits and nothing touches russh, the
 //! same layering `ssh::sftp::wire` has under `ssh::sftp::client` — the channel
 //! and the select loop live in `App::pane_connect_flow`.
 //!
-//! **The pane's interior is not themed, and cannot be.** `tui-term` sets every
-//! cell, blanks included, to the colours the remote asked for, with a default
-//! cell coming out as the terminal's own default. That is correct: a terminal
+//! **The pane's interior is not themed, and cannot be.** `Emulator::render` sets
+//! every cell, blanks included, to the colours the remote asked for, with a
+//! default cell coming out as the terminal's own default. That is correct: a terminal
 //! emulator's job is to show what the remote sent, and repainting `htop` in
 //! the app's palette would be the bug. The border, the title and the footer
 //! are the app's, so the pane still reads as part of it.
@@ -26,15 +26,15 @@ use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::text::Line;
-use tui_term::vt100;
-use tui_term::widget::{Cursor, PseudoTerminal};
+use ratatui::widgets::Clear;
 
 use crate::config::SystemInfo;
 use crate::i18n::Strings;
 use crate::ssh::sysinfo::Usage;
+use crate::tui::emulator::Emulator;
 use crate::tui::{theme, vt_input, widgets};
 
-/// Rows the parser keeps above the visible screen.
+/// Rows the emulator keeps above the visible screen.
 ///
 /// Retained from the first version even though nothing can scroll back to
 /// them yet: the forward report and the `run_on_connect` output are fed in
@@ -78,7 +78,7 @@ enum Prefix {
 
 pub struct SessionPaneState {
     server_name: String,
-    parser: vt100::Parser,
+    emulator: Emulator,
     prefix: Prefix,
     dirty: bool,
     /// The totals the one-off probe learned, and the used figures re-read
@@ -94,7 +94,7 @@ impl SessionPaneState {
     pub fn new(server_name: String, cols: u16, rows: u16) -> Self {
         Self {
             server_name,
-            parser: vt100::Parser::new(rows, cols, SCROLLBACK),
+            emulator: Emulator::new(cols, rows, SCROLLBACK),
             prefix: Prefix::Idle,
             dirty: true,
             mem_total_bytes: None,
@@ -103,9 +103,9 @@ impl SessionPaneState {
         }
     }
 
-    /// Bytes from the remote, straight into the parser.
+    /// Bytes from the remote, straight into the emulator.
     pub fn feed(&mut self, bytes: &[u8]) {
-        self.parser.process(bytes);
+        self.emulator.feed(bytes);
         self.dirty = true;
     }
 
@@ -119,24 +119,17 @@ impl SessionPaneState {
         self.feed(b"\r\n");
     }
 
-    /// Follows the pane, and tells the parser before the remote is told.
+    /// Follows the pane, and tells the emulator before the remote is told.
     ///
-    /// **Narrowing loses the tail of every line already on the grid, and
-    /// widening does not bring it back.** `vt100::Grid::set_size` resizes each
-    /// row with `Cell::new()` padding, which truncates rather than reflows —
-    /// there is no rewrap in the crate to reach for. That is what a plain
-    /// xterm does too, but most terminals people actually use (VTE, kitty,
-    /// alacritty, wezterm) reflow, so it reads as a regression against the
-    /// terminal the app is running in. `narrowing_truncates_what_is_already_on
-    /// _the_grid` pins it so a later backend change is a deliberate one.
+    /// What is already on the grid is rewrapped, so narrowing loses nothing and
+    /// widening puts a wrapped line back together (#55).
     ///
     /// The grid's width has to stay equal to the width the remote was told:
     /// autowrap happens at the grid edge, so a grid wider than the remote's
     /// idea of the window would let a long line run past the visible area
-    /// instead of wrapping into it. That rules out the obvious workaround of
-    /// only ever growing.
+    /// instead of wrapping into it.
     pub fn resize(&mut self, cols: u16, rows: u16) {
-        self.parser.screen_mut().set_size(rows, cols);
+        self.emulator.resize(cols, rows);
         self.dirty = true;
     }
 
@@ -181,7 +174,7 @@ impl SessionPaneState {
     /// On the title and not the footer, deliberately. The footer is what sizes
     /// the pane — `viewport` counts its wrapped rows — so a line that grows
     /// when the first reading lands would resize the remote PTY mid-session,
-    /// and narrowing a `vt100` grid truncates every line already on it.
+    /// and a full-screen program repaints on every one of those.
     fn usage_title(&self, strings: &Strings) -> String {
         let mut title = format!("{}{}", strings.session_pane_title_prefix, self.server_name);
         if let (Some(used), Some(total)) = (self.usage.mem_used_bytes, self.mem_total_bytes) {
@@ -201,7 +194,7 @@ impl SessionPaneState {
     /// ordinary idiom in exactly those programs and a detach closes the
     /// session. `Ctrl+B d` still works everywhere.
     pub fn alt_screen(&self) -> bool {
-        self.parser.screen().alternate_screen()
+        self.emulator.alternate_screen()
     }
 
     pub fn prefix_armed(&self) -> bool {
@@ -306,19 +299,18 @@ impl SessionPaneState {
     /// DECCKM comes off the live screen, so the arrows are whatever the
     /// program currently running asked for rather than a guess.
     fn encode(&self, key: KeyEvent) -> Option<Vec<u8>> {
-        vt_input::encode(key, self.parser.screen().application_cursor())
+        vt_input::encode(key, self.emulator.application_cursor())
     }
 
     pub fn render(&mut self, frame: &mut Frame, area: Rect, strings: &Strings) {
-        // The style rides on the block and not on the widget: `PseudoTerminal`
-        // renders a `Clear` before anything else, which resets cells to the
-        // terminal's own default, and `Block::render` paints its style over
-        // the whole area afterwards. That is `widgets::clear_surface`'s rule
-        // honoured through the only hook the widget offers — its own `style`
-        // is stored and never read.
+        // The style rides on the block, which paints it over the whole area
+        // after the `Clear` has reset the cells; the emulator then overwrites
+        // the interior with the remote's own.
         let block = widgets::panel(&self.usage_title(strings)).style(theme::root());
-        let cursor = Cursor::default().style(Style::default().fg(theme::accent()));
-        frame.render_widget(PseudoTerminal::new(self.parser.screen()).block(block).cursor(cursor), area);
+        let inner = block.inner(area);
+        frame.render_widget(Clear, area);
+        frame.render_widget(block, area);
+        self.emulator.render(inner, frame.buffer_mut(), Style::default().fg(theme::accent()));
     }
 
     /// The whole frame: the app's header and `footer` around the pane.
@@ -355,9 +347,8 @@ pub fn footer(prefix_armed: bool, alt_screen: bool, strings: &Strings) -> Vec<Li
 /// **Padded to the height the shell's footer will take**, and that is the whole
 /// reason it takes a width. The body rect is derived from the footer, so a
 /// shorter hint here would make the pane one row taller than the shell is about
-/// to inherit — and narrowing a `vt100` grid cuts the tail off every line
-/// already on it (#55), which here is exactly the script output somebody was
-/// waiting to read.
+/// to inherit, and the script output somebody is reading would jump when the
+/// shell starts.
 ///
 /// It names only `Ctrl+B d`, because that is the only binding live in this
 /// phase: there is no shell to send anything else to.
@@ -507,10 +498,8 @@ mod tests {
         assert_eq!(sent(pane.handle_key(key(KeyCode::Esc), late)), Some(vec![0x1b, 0x1b]));
     }
 
-    /// The pane the script writes into has to be the size the shell inherits:
-    /// `vt100` truncates on a narrowing resize and never brings the text back
-    /// (#55), so a shorter script-phase footer would eat the script's own
-    /// output the moment the shell started.
+    /// The pane the script writes into has to be the size the shell inherits,
+    /// which is the size the remote PTY was already given.
     #[test]
     fn the_script_footer_sizes_the_pane_exactly_as_the_shell_footer_does() {
         for width in [40, 60, 80, 100, 132] {
@@ -617,39 +606,38 @@ mod tests {
         assert!(rendered.contains("web-1"));
     }
 
-    /// Narrowing the pane truncates every line already on the grid, and
-    /// widening it back does not restore them — `vt100` pads and truncates
-    /// rather than reflowing. Pinned rather than fixed: the grid's width must
-    /// equal the width the remote was told, or autowrap happens in the wrong
-    /// column, so "only ever grow the grid" is not available. Replacing the
-    /// backend with one that reflows is the real fix, and it should be a
-    /// deliberate change rather than something this test starts passing by
-    /// accident.
-    #[test]
-    fn narrowing_truncates_what_is_already_on_the_grid() {
-        let mut pane = SessionPaneState::new("web-1".into(), 70, 10);
-        pane.feed(b"Welcome to Ubuntu 24.04.4 LTS (GNU/Linux 6.8.0-generic x86_64)");
-        assert_eq!(pane.parser.screen().contents(), "Welcome to Ubuntu 24.04.4 LTS (GNU/Linux 6.8.0-generic x86_64)");
-
-        pane.resize(36, 10);
-        assert_eq!(pane.parser.screen().contents(), "Welcome to Ubuntu 24.04.4 LTS (GNU/L");
-
-        pane.resize(70, 10);
-        assert_eq!(pane.parser.screen().contents(), "Welcome to Ubuntu 24.04.4 LTS (GNU/L", "widening cannot undo it");
+    /// The pane's interior, row by row as drawn.
+    fn drawn(pane: &mut SessionPaneState, cols: u16, rows: u16) -> Vec<String> {
+        let mut terminal = Terminal::new(TestBackend::new(cols + 4, rows + 2)).expect("test backend");
+        let mut inner = Rect::default();
+        terminal
+            .draw(|frame| {
+                inner = widgets::panel("").inner(frame.area());
+                pane.render(frame, frame.area(), &EN);
+            })
+            .expect("render");
+        let buffer = terminal.backend().buffer();
+        (inner.top()..inner.bottom())
+            .map(|y| (inner.left()..inner.right()).map(|x| buffer[(x, y)].symbol()).collect::<String>().trim_end().to_string())
+            .collect()
     }
 
-    /// Widening alone never loses anything, which is worth stating next to the
-    /// test above: the damage needs a narrowing, not any resize at all.
+    /// Narrowing rewraps what is already on the grid, and widening puts it back
+    /// together (#55). With the `vt100` backend the first resize cut the line
+    /// at column 36 and the second could not undo it.
     #[test]
-    fn widening_keeps_everything_and_wraps_stay_wrapped() {
-        let mut pane = SessionPaneState::new("web-1".into(), 36, 10);
-        pane.feed(b"Welcome to Ubuntu 24.04.4 LTS (GNU/Linux 6.8.0-generic x86_64)");
-        pane.resize(70, 20);
+    fn a_resize_rewraps_what_is_already_on_the_grid() {
+        const BANNER: &str = "Welcome to Ubuntu 24.04.4 LTS (GNU/Linux 6.8.0-generic x86_64)";
+        let mut pane = SessionPaneState::new("web-1".into(), 70, 10);
+        pane.feed(BANNER.as_bytes());
+        pane.feed(b"\x1b[?25l");
 
-        assert_eq!(pane.parser.screen().size(), (20, 70));
-        let contents = pane.parser.screen().contents();
-        assert!(contents.starts_with("Welcome to Ubuntu 24.04.4 LTS (GNU/L"));
-        assert!(contents.contains("x86_64)"), "nothing is lost, it stays wrapped where it landed");
+        pane.resize(36, 10);
+        assert_eq!(drawn(&mut pane, 36, 10)[..2], [&BANNER[..36], &BANNER[36..]], "the tail moved to the next row");
+
+        pane.resize(70, 10);
+        let rows = drawn(&mut pane, 70, 10);
+        assert_eq!(rows[..2], [BANNER, ""], "and back onto one");
     }
 
     fn snapshot() -> SystemInfo {
@@ -702,8 +690,7 @@ mod tests {
 
     /// On the title and never the footer. `viewport` measures the footer's
     /// wrapped rows, so a live figure there would resize the remote PTY the
-    /// moment the first reading landed — and narrowing a `vt100` grid cuts the
-    /// tail off every line already on it.
+    /// moment the first reading landed.
     #[test]
     fn a_live_reading_never_resizes_the_pane() {
         let area = Rect::new(0, 0, 80, 24);
@@ -721,7 +708,7 @@ mod tests {
         let mut pane = pane();
         pane.feed_line("-L 8080 -> localhost:80");
         pane.feed_line("second");
-        let contents = pane.parser.screen().contents();
+        let contents = pane.emulator.contents();
         assert!(contents.starts_with("-L 8080 -> localhost:80\nsecond"), "got {contents:?}");
     }
 }
