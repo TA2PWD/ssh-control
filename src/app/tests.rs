@@ -573,10 +573,17 @@ fn the_help_overlay_swallows_the_key_that_closes_it() {
     type_password(&mut app, PASSWORD);
 
     press(&mut app, KeyEvent::from(KeyCode::F(2)));
-    assert!(unlocked(&app).help_open);
+    assert!(unlocked(&app).help.is_some());
+
+    // `d` deletes on the list behind, and an arrow only turns the page.
+    for key in [char_key('d'), KeyEvent::from(KeyCode::Right)] {
+        press(&mut app, key);
+        assert!(unlocked(&app).help.is_some());
+        assert_eq!(screen_name(&app), "MainMenu");
+    }
 
     press(&mut app, char_key('q'));
-    assert!(!unlocked(&app).help_open);
+    assert!(unlocked(&app).help.is_none());
     assert!(!app.should_quit, "the closing key must not reach the screen behind it");
 }
 

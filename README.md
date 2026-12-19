@@ -29,8 +29,8 @@ so `vim`, `htop`, `tmux` and Ctrl+C behave exactly as they would under plain
   client: upload and download files or whole folders, with progress and a
   cancel key
 - **Search** — `/` filters the server list by name, host or username
-- **Keybinding overlay** — `F2` (or `?` on the lists) shows what the current
-  screen can do
+- **Built-in help** — `F2` (or `?` on the lists) opens a short manual on the
+  page about the current screen, with a page listing that screen's keys
 - **Four UI languages** — English, Turkish, Spanish, Russian
 
 ## Platform
@@ -99,7 +99,8 @@ from a service manager.
 | File browser | `Tab` switch pane · `Enter` open · `Backspace` up · `Space` mark · `t` transfer · `r` refresh · `.` hidden files · `Esc` back |
 | Session pane | `Ctrl+B` `d` detach · `Ctrl+B` `[` scroll back (`↑`/`↓` `PgUp`/`PgDn` `Home`/`End`, `Esc` or `q` to return) · `Ctrl+B` `Ctrl+B` send a literal `Ctrl+B` · `Esc` `Esc` quick detach (off inside full-screen programs like vim) · every other key goes to the remote shell |
 | Settings | `←`/`→` switch tab · `Esc` back |
-| Anywhere | `F2` keybindings, and `?` on the lists and the run log |
+| Anywhere | `F2` help, and `?` on the lists and the run log |
+| Help | `←`/`→` page · `↑`/`↓` `PgUp`/`PgDn` `Home`/`End` scroll · `Esc` or `q` close |
 
 While `/` is open every key is filter text, so the single-letter shortcuts are
 unavailable until `Enter` (connect, keeping the filter) or `Esc` (clear it).

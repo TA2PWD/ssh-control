@@ -271,18 +271,23 @@ fn render_lines_scrolled(frame: &mut Frame, rect: Rect, title: &str, lines: Vec<
     // without them a clamped form looks like the whole form.
     let more_above = offset > 0;
     let more_below = offset + visible < total;
-    let title = pad_title(title);
-    let title = match (more_above, more_below) {
-        (true, true) => format!("{title}↑↓ "),
-        (true, false) => format!("{title}↑ "),
-        (false, true) => format!("{title}↓ "),
-        (false, false) => title,
-    };
+    let title = scroll_marks(title, more_above, more_below);
 
     let block = block.title(Span::styled(title, Style::default().fg(theme::accent()).add_modifier(Modifier::BOLD)));
     let paragraph = Paragraph::new(lines).scroll((offset as u16, 0)).block(block);
     let paragraph = if wrap { paragraph.wrap(Wrap { trim: false }) } else { paragraph };
     frame.render_widget(paragraph, rect);
+}
+
+/// `title` with arrows for the rows that are off screen in either direction.
+pub fn scroll_marks(title: &str, more_above: bool, more_below: bool) -> String {
+    let title = pad_title(title);
+    match (more_above, more_below) {
+        (true, true) => format!("{title}↑↓ "),
+        (true, false) => format!("{title}↑ "),
+        (false, true) => format!("{title}↓ "),
+        (false, false) => title,
+    }
 }
 
 /// A form's lines in a bordered block, scrolled to keep the focused row

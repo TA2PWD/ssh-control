@@ -44,7 +44,7 @@ use crate::tui::theme::{self, Theme};
 use crate::tui::totp_prompt::{TotpPromptOutcome, TotpPromptState};
 use crate::ssh::{sftp, transfer};
 use crate::tui::file_browser::{BrowserEntry, FileBrowserOutcome, FileBrowserState, Side, TransferProgress};
-use crate::tui::help::{self, HelpTopic};
+use crate::tui::help::{HelpState, HelpTopic};
 use crate::tui::overwrite::{Decision, OverwriteChoice, OverwriteState};
 use crate::tui::totp_unlock::{TotpUnlockOutcome, TotpUnlockState};
 use crate::tui::unlock::{UnlockMode, UnlockOutcome, UnlockState};
@@ -123,7 +123,7 @@ pub(crate) struct UnlockedState {
     /// The keybinding overlay. Modal while it is up: it takes the next key to
     /// dismiss itself and hands nothing through to the screen underneath, so a
     /// key pressed to close it can never also act on the list behind it.
-    pub(crate) help_open: bool,
+    pub(crate) help: Option<HelpState>,
 }
 
 pub(crate) enum AppState {
@@ -542,9 +542,7 @@ impl App {
                 // One draw for the whole screen, because the help overlay has
                 // to land on top of whatever the screen drew — a second draw
                 // call would start from a cleared frame instead.
-                let help_open = u.help_open;
-                let topic = help_topic(&u.screen);
-                let UnlockedState { config, screen, .. } = &mut **u;
+                let UnlockedState { config, screen, help, .. } = &mut **u;
                 terminal.terminal.draw(|frame| {
                     let area = frame.area();
                     chrome::paint_background(frame, area);
@@ -581,8 +579,8 @@ impl App {
                         Screen::ForwardForm(state) => state.render(frame, area, strings),
                         Screen::ConfirmDeleteForward { state, .. } => state.render(frame, area, strings),
                     }
-                    if help_open {
-                        help::render(frame, area, topic, strings);
+                    if let Some(help) = help {
+                        help.render(frame, area, strings);
                     }
                 })?;
             }
@@ -1015,7 +1013,7 @@ impl App {
         } else {
             Screen::MainMenu(MainMenuState::new())
         };
-        AppState::Unlocked(Box::new(UnlockedState { config, master_key, slots, screen, status: None, help_open: false }))
+        AppState::Unlocked(Box::new(UnlockedState { config, master_key, slots, screen, status: None, help: None }))
     }
 
     /// For the paths that have *just* checked a live code — enrolment and the
@@ -1029,7 +1027,7 @@ impl App {
             slots,
             screen: Screen::MainMenu(MainMenuState::new()),
             status: None,
-            help_open: false,
+            help: None,
         }))
     }
 
@@ -1079,12 +1077,14 @@ impl App {
         // so the screens where it cannot be confused with typing offer it as
         // well, through their own `Help` outcome.
         if let AppState::Unlocked(u) = &mut self.state {
-            if u.help_open {
-                u.help_open = false;
+            if let Some(help) = &mut u.help {
+                if !help.handle_key(key) {
+                    u.help = None;
+                }
                 return NextStep::None;
             }
             if key.code == crossterm::event::KeyCode::F(2) {
-                u.help_open = true;
+                u.help = Some(HelpState::new(help_topic(&u.screen)));
                 return NextStep::None;
             }
         }
@@ -1250,7 +1250,7 @@ impl App {
             NextStep::None => {}
             NextStep::Help => {
                 if let AppState::Unlocked(u) = &mut self.state {
-                    u.help_open = true;
+                    u.help = Some(HelpState::new(help_topic(&u.screen)));
                 }
             }
             NextStep::Quit => {
