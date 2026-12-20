@@ -39,8 +39,8 @@ Linux, macOS, the BSDs, and Windows 10 1809 or later. Packaging is deb, rpm,
 Arch, a portable tarball and a Windows zip. Elsewhere, build it from source.
 
 On Windows, [Windows Terminal](https://aka.ms/terminal) is the recommended place
-to run it. It works in the older console window too, with the limits listed
-under [On Windows](#on-windows).
+to run it. The older console window understands the same escape sequences, but
+has had less testing. See also [On Windows](#on-windows).
 
 ## Install
 
