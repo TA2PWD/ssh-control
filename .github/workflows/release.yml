@@ -171,11 +171,58 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
+  windows-package:
+    name: Windows zip
+    needs: [verify, test]
+    runs-on: windows-latest
+    env:
+      VERSION: ${{ needs.verify.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      # The C runtime is linked in (see .cargo/config.toml), so the exe runs
+      # on a machine without the Visual C++ redistributable.
+      - name: Build
+        run: cargo build --release --locked
+
+      # PowerShell only stops for a cmdlet that failed, not for a program.
+      - name: Smoke test
+        run: |
+          $exe = "target\release\ssh-control.exe"
+          foreach ($flag in "--version", "--help") {
+            & $exe $flag
+            if ($LASTEXITCODE -ne 0) { throw "$flag exited with $LASTEXITCODE" }
+          }
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $dumpbin = & $vswhere -latest -products * -find "VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe" | Select-Object -First 1
+          if (-not $dumpbin) { throw "dumpbin not found" }
+          $imports = & $dumpbin /nologo /dependents $exe
+          $imports
+          if ($imports -match "vcruntime|msvcp") { throw "the exe needs the Visual C++ redistributable" }
+
+      - name: Pack
+        run: |
+          $staging = "ssh-control-$env:VERSION-x86_64-windows"
+          New-Item -ItemType Directory dist, $staging | Out-Null
+          Copy-Item target\release\ssh-control.exe, README.md, LICENSE $staging
+          Compress-Archive $staging "dist\$staging.zip"
+          Get-ChildItem dist
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows-package
+          path: dist/*
+          if-no-files-found: error
+
   release:
     name: Publish release
-    # `verify` is in here for its outputs, not for ordering — the other two
+    # `verify` is in here for its outputs, not for ordering — the others
     # already depend on it.
-    needs: [verify, linux-packages, arch-package]
+    needs: [verify, linux-packages, arch-package, windows-package]
     runs-on: ubuntu-latest
     steps:
       # First, because actions/checkout cleans the workspace — the artifacts
