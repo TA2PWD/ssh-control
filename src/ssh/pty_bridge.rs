@@ -1,3 +1,7 @@
+use std::future::poll_fn;
+use std::pin::pin;
+use std::task::Poll;
+
 use russh::ChannelMsg;
 use russh::client;
 
@@ -24,6 +28,23 @@ enum InputEvent {
     /// unix has this: stdin can be a pipe that ends, a console cannot.
     #[cfg_attr(windows, allow(dead_code))]
     Eof,
+}
+
+/// The most output that is gathered for one write to the terminal. A flood of
+/// it has to leave room for the `Ctrl+C` that stops it.
+const MOST_AT_ONCE: usize = 64 * 1024;
+
+/// What `future` has to give right now, or `None` if it would have to be
+/// waited for.
+async fn at_once<F: Future>(future: F) -> Option<F::Output> {
+    let mut future = pin!(future);
+    poll_fn(|cx| {
+        Poll::Ready(match future.as_mut().poll(cx) {
+            Poll::Ready(output) => Some(output),
+            Poll::Pending => None,
+        })
+    })
+    .await
 }
 
 /// Opens a PTY + shell on `handle` and bridges it with the local terminal's
@@ -56,6 +77,7 @@ pub async fn run_interactive(handle: &client::Handle<Handler>) -> Result<()> {
 
     let mut input = Input::open()?;
     let mut output = Output::new();
+    let mut arrived = Vec::new();
 
     loop {
         tokio::select! {
@@ -69,17 +91,53 @@ pub async fn run_interactive(handle: &client::Handle<Handler>) -> Result<()> {
                 }
             },
             msg = channel.wait() => {
-                match msg {
-                    Some(ChannelMsg::Data { data }) => output.write(&data).await?,
-                    Some(ChannelMsg::ExtendedData { data, .. }) => output.write(&data).await?,
-                    Some(ChannelMsg::ExitStatus { .. }) | Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) | None => {
-                        break;
+                // A flood of output comes as thousands of small messages, and
+                // a write to a Windows console costs much the same however
+                // little is in it. So what is already here goes out together.
+                let mut next = Some(msg);
+                let mut ended = false;
+                while let Some(msg) = next {
+                    match msg {
+                        Some(ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. }) => {
+                            arrived.extend_from_slice(&data);
+                        }
+                        Some(ChannelMsg::ExitStatus { .. } | ChannelMsg::Eof | ChannelMsg::Close) | None => {
+                            ended = true;
+                            break;
+                        }
+                        _ => {}
                     }
-                    _ => {}
+                    next = if arrived.len() < MOST_AT_ONCE { at_once(channel.wait()).await } else { None };
+                }
+                if !arrived.is_empty() {
+                    output.write(&arrived).await?;
+                    arrived.clear();
+                }
+                if ended {
+                    break;
                 }
             }
         }
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The bridge asks this way after every message, so an answer that is lost
+    /// is a piece of the remote's output that never reaches the screen.
+    #[tokio::test]
+    async fn asking_for_what_is_there_neither_waits_nor_loses_anything() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        assert_eq!(at_once(rx.recv()).await, None, "nothing has been sent yet");
+        tx.send(1).await.unwrap();
+        tx.send(2).await.unwrap();
+        assert_eq!(at_once(rx.recv()).await, Some(Some(1)));
+        assert_eq!(rx.recv().await, Some(2));
+        drop(tx);
+        assert_eq!(at_once(rx.recv()).await, Some(None), "the end is an answer too");
+    }
 }
