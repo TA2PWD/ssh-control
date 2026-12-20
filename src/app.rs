@@ -3275,6 +3275,14 @@ fn summarize(summary: &transfer::TransferSummary, strings: &Strings) -> String {
             text.push_str(&format!(" (+{})", summary.failures.len() - 1));
         }
     }
+    if let Some(first) = summary.invalid_names.first() {
+        text.push_str(" — ");
+        text.push_str(strings.transfer_invalid_name_prefix);
+        text.push_str(first);
+        if summary.invalid_names.len() > 1 {
+            text.push_str(&format!(" (+{})", summary.invalid_names.len() - 1));
+        }
+    }
     text
 }
 
