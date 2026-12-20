@@ -3525,6 +3525,7 @@ dependencies = [
  "aes-gcm",
  "alacritty_terminal",
  "argon2 0.5.3",
+ "aws-lc-rs",
  "base64 0.23.1",
  "clap",
  "crossterm",
@@ -3532,6 +3533,7 @@ dependencies = [
  "getrandom 0.4.3",
  "hkdf 0.13.0",
  "keyring",
+ "keyring-core",
  "libc",
  "qrcode",
  "ratatui",
@@ -3545,6 +3547,7 @@ dependencies = [
  "tokio",
  "totp-rs",
  "uuid",
+ "windows-sys 0.61.2",
  "zeroize",
 ]
 

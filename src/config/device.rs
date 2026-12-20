@@ -157,8 +157,7 @@ impl DeviceStore {
     /// `vault_id` scopes the entry so two vaults on one machine — say a
     /// personal one and one under `--config` — never share device state.
     pub fn open(vault_id: &str) -> Result<Self> {
-        let entry = Entry::new(KEYRING_SERVICE, vault_id)
-            .map_err(|e| AppError::Keyring(e.to_string()))?;
+        let entry = new_entry(vault_id).map_err(|e| AppError::Keyring(e.to_string()))?;
         Ok(Self { entry })
     }
 
@@ -203,6 +202,26 @@ impl DeviceStore {
             None => self.delete(),
         }
     }
+}
+
+#[cfg(any(test, not(windows)))]
+fn new_entry(vault_id: &str) -> keyring::Result<Entry> {
+    Entry::new(KEYRING_SERVICE, vault_id)
+}
+
+/// Credential Manager entries have a persistence, and the default one follows
+/// a domain user with a roaming profile to every machine they log into. A
+/// device key must not: `Local` keeps it on this one, as Secret Service and
+/// Keychain do. `keyring::Entry::new` has no way to ask for it.
+#[cfg(all(windows, not(test)))]
+fn new_entry(vault_id: &str) -> keyring::Result<Entry> {
+    // What `Entry::new` does first: the store is set up on the first look.
+    if Entry::store_status().is_err() {
+        return Err(keyring::Error::NoDefaultStore);
+    }
+    let modifiers = std::collections::HashMap::from([("persistence", "Local")]);
+    let inner = keyring_core::Entry::new_with_modifiers(KEYRING_SERVICE, vault_id, &modifiers)?;
+    Ok(Entry { inner })
 }
 
 /// Wall-clock seconds, saturating to 0 rather than panicking on a clock set
@@ -308,6 +327,25 @@ mod tests {
         assert_eq!(restored.totp_secret.as_ref().map(|s| s.as_str()), Some("JBSWY3DPEHPK3PXP"));
         assert_eq!(restored.replay_step, 42);
         assert_eq!(restored.failed_attempts, 3);
+    }
+
+    /// Credential Manager refuses a secret of more than
+    /// `CRED_MAX_CREDENTIAL_BLOB_SIZE`, and finding out from a user whose
+    /// counters grew would be late.
+    #[test]
+    fn the_largest_state_fits_in_a_windows_credential() {
+        const CRED_MAX_CREDENTIAL_BLOB_SIZE: usize = 2560;
+
+        let mut state = DeviceState::new().expect("generate");
+        // Four times the secret the app generates: one typed in from elsewhere
+        // may be longer.
+        state.totp_secret = Some(Secret::from("A".repeat(128)));
+        state.replay_step = u64::MAX;
+        state.failed_attempts = u32::MAX;
+        state.last_password_check_unix = u64::MAX;
+
+        let size = serde_json::to_vec(&state).expect("serialize").len();
+        assert!(size < CRED_MAX_CREDENTIAL_BLOB_SIZE / 2, "{size} bytes");
     }
 
     #[test]

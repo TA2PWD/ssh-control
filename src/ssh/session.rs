@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use russh::client;
 use russh::keys::agent::AgentIdentity;
-use russh::keys::agent::client::AgentClient;
+use russh::keys::agent::client::{AgentClient, AgentStream};
 use russh::keys::{PrivateKeyWithHashAlg, load_secret_key};
 use uuid::Uuid;
 
@@ -303,13 +303,7 @@ async fn authenticate(handle: &mut client::Handle<Handler>, server: &Endpoint) -
 /// `AppError::SshAgent` rather than `SshAuthFailed`, because in none of them is
 /// there anything wrong with the user's account on the remote host.
 async fn authenticate_via_agent(handle: &mut client::Handle<Handler>, username: &str) -> Result<()> {
-    let mut agent = AgentClient::connect_env().await.map_err(|e| {
-        AppError::SshAgent(match e {
-            russh::keys::Error::EnvVar(_) => "SSH_AUTH_SOCK is not set — no agent is running".to_string(),
-            russh::keys::Error::BadAuthSock => "SSH_AUTH_SOCK points at a socket that is not there — the agent has gone away".to_string(),
-            other => format!("could not reach the agent: {other}"),
-        })
-    })?;
+    let mut agent = connect_agent().await?;
 
     let identities = agent
         .request_identities()
@@ -347,10 +341,78 @@ async fn authenticate_via_agent(handle: &mut client::Handle<Handler>, username: 
     Err(AppError::SshAuthFailed("the server accepted none of the agent's keys".into()))
 }
 
+/// An agent, whatever it is reached over.
+type Agent = AgentClient<Box<dyn AgentStream + Send + Unpin>>;
+
+#[cfg(unix)]
+async fn connect_agent() -> Result<Agent> {
+    let agent = AgentClient::connect_env().await.map_err(|e| {
+        AppError::SshAgent(match e {
+            russh::keys::Error::EnvVar(_) => "SSH_AUTH_SOCK is not set — no agent is running".to_string(),
+            russh::keys::Error::BadAuthSock => "SSH_AUTH_SOCK points at a socket that is not there — the agent has gone away".to_string(),
+            other => format!("could not reach the agent: {other}"),
+        })
+    })?;
+    Ok(agent.dynamic())
+}
+
+/// The first agent that answers: the one `SSH_AUTH_SOCK` names, the one that
+/// comes with Windows, then Pageant or something that speaks its protocol.
+#[cfg(windows)]
+async fn connect_agent() -> Result<Agent> {
+    let named = std::env::var("SSH_AUTH_SOCK").ok();
+    let pipes = agent_pipes(named.as_deref());
+    for pipe in &pipes {
+        if let Ok(agent) = AgentClient::connect_named_pipe(pipe).await {
+            return Ok(agent.dynamic());
+        }
+    }
+    // Connecting to Pageant also succeeds when there is none: it is reached
+    // through a window, which is first looked for when there is a request.
+    if let Ok(mut agent) = AgentClient::connect_pageant().await
+        && agent.request_identities().await.is_ok()
+    {
+        return Ok(agent.dynamic());
+    }
+
+    // The service is disabled on a fresh Windows, so this is what most people
+    // who pick the agent see first. It has to say what to do about it.
+    Err(AppError::SshAgent(format!(
+        "no agent is running (tried {} and Pageant) — see `Get-Service ssh-agent`, and start it with `Start-Service ssh-agent`",
+        pipes.join(", ")
+    )))
+}
+
+/// The named pipes an agent may be listening on, in the order to try them.
+///
+/// `SSH_AUTH_SOCK` only counts when it is a pipe. Git Bash sets it to the
+/// path of a unix socket, which nothing outside of it can open.
+#[cfg(windows)]
+fn agent_pipes(auth_sock: Option<&str>) -> Vec<&str> {
+    const OPENSSH: &str = r"\\.\pipe\openssh-ssh-agent";
+
+    let mut pipes: Vec<&str> = auth_sock.into_iter().filter(|path| path.starts_with(r"\\.\pipe\")).collect();
+    if !pipes.contains(&OPENSSH) {
+        pipes.push(OPENSSH);
+    }
+    pipes
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::config::AuthMethod;
+
+    #[cfg(windows)]
+    #[test]
+    fn the_agent_the_environment_names_is_tried_first() {
+        const OPENSSH: &str = r"\\.\pipe\openssh-ssh-agent";
+
+        assert_eq!(agent_pipes(Some(r"\\.\pipe\1password")), [r"\\.\pipe\1password", OPENSSH]);
+        assert_eq!(agent_pipes(Some(OPENSSH)), [OPENSSH], "once is enough");
+        assert_eq!(agent_pipes(Some("/tmp/ssh-x/agent.1")), [OPENSSH], "a unix socket is not a pipe");
+        assert_eq!(agent_pipes(None), [OPENSSH]);
+    }
 
     fn entry(name: &str) -> ServerEntry {
         ServerEntry::new(name.into(), format!("{name}.example.com"), 22, "root".into(), AuthMethod::Agent)

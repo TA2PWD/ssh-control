@@ -55,6 +55,8 @@ pub struct BrowserEntry {
 /// and an index-keyed mark would then quietly point at a different file — which
 /// on a transfer means moving something the user never selected.
 pub struct PaneState {
+    /// Empty on the local pane when it lists the drives of a Windows machine,
+    /// which is the level above every root and has no path of its own.
     pub cwd: String,
     entries: Vec<BrowserEntry>,
     selected: usize,
@@ -234,6 +236,12 @@ impl FileBrowserState {
         (self.focus, self.pane(self.focus.other()).cwd.clone())
     }
 
+    /// Whether the local pane lists the drives. Nothing can be copied to or
+    /// from there: a drive is not a file, and the list is not a directory.
+    pub fn at_drives(&self) -> bool {
+        self.local.cwd.is_empty()
+    }
+
     /// Re-reads the local directory. Synchronous by design — `std::fs` needs no
     /// flow, and a local listing that fails should show on the pane rather than
     /// tear the screen down.
@@ -348,7 +356,7 @@ impl FileBrowserState {
     fn go_to(&mut self, path: String) -> FileBrowserOutcome {
         match self.focus {
             Side::Local => {
-                self.local.enter(path);
+                self.local.enter(typed_local_path(path));
                 self.reload_local();
                 FileBrowserOutcome::None
             }
@@ -365,10 +373,14 @@ impl FileBrowserState {
         match self.focus {
             Side::Local => {
                 let current = PathBuf::from(&self.local.cwd);
-                let Some(parent) = current.parent() else {
-                    return FileBrowserOutcome::None;
+                let parent = match current.parent() {
+                    Some(parent) => parent.to_string_lossy().into_owned(),
+                    // Above a root there is nothing on unix, and the other
+                    // drives on Windows.
+                    None if cfg!(windows) && !self.at_drives() => String::new(),
+                    None => return FileBrowserOutcome::None,
                 };
-                self.local.enter(parent.to_string_lossy().into_owned());
+                self.local.enter(parent);
                 self.reload_local();
                 FileBrowserOutcome::None
             }
@@ -480,7 +492,9 @@ fn render_pane(frame: &mut Frame, area: Rect, pane: &mut PaneState, label: &str,
             .iter()
             .map(|entry| {
                 let marked = pane.marked.contains(&entry.name);
-                let name = if entry.is_dir { format!("{}/", entry.name) } else { entry.name.clone() };
+                // A drive is called `C:\`, which already says that it is one.
+                let slash = if entry.is_dir && !entry.name.ends_with(std::path::is_separator) { "/" } else { "" };
+                let name = format!("{}{slash}", entry.name);
                 let size = if entry.is_dir { String::new() } else { format_size(entry.size) };
                 let mut style = Style::default();
                 if entry.is_dir {
@@ -502,7 +516,8 @@ fn render_pane(frame: &mut Frame, area: Rect, pane: &mut PaneState, label: &str,
     // final component are what tell you where you are, so a long path loses
     // the middle rather than either end.
     let width = area.width.saturating_sub(label.len() as u16 + 6) as usize;
-    let title = format!(" {label}: {} ", ellipsize_middle(&pane.cwd, width.max(8)));
+    let place = if pane.cwd.is_empty() { strings.file_browser_drives } else { &pane.cwd };
+    let title = format!(" {label}: {} ", ellipsize_middle(place, width.max(8)));
 
     let list = List::new(items)
         .block(widgets::focus_panel(&title, focused))
@@ -523,6 +538,11 @@ fn render_pane(frame: &mut Frame, area: Rect, pane: &mut PaneState, label: &str,
 /// than shown: it could not be transferred without corrupting it, and a row
 /// that cannot be acted on is worse than an absent one.
 fn read_local_dir(path: &Path, show_hidden: bool) -> std::io::Result<Vec<BrowserEntry>> {
+    #[cfg(windows)]
+    if path.as_os_str().is_empty() {
+        return Ok(drives());
+    }
+
     let mut entries = Vec::new();
     for entry in std::fs::read_dir(path)? {
         let entry = entry?;
@@ -530,7 +550,9 @@ fn read_local_dir(path: &Path, show_hidden: bool) -> std::io::Result<Vec<Browser
         let Some(name) = raw.to_str().map(|s| s.to_string()) else {
             continue;
         };
-        if !show_hidden && name.starts_with('.') {
+        // Dotfiles on Windows too: `.ssh` and `.git` carry no attribute there,
+        // and nobody expects to see them.
+        if !show_hidden && (name.starts_with('.') || is_marked_hidden(&entry)) {
             continue;
         }
         // `metadata` follows symlinks, which is what makes a symlinked
@@ -548,6 +570,62 @@ fn read_local_dir(path: &Path, show_hidden: bool) -> std::io::Result<Vec<Browser
         entries.push(BrowserEntry { name, is_dir: meta.is_dir(), size: meta.len() });
     }
     Ok(entries)
+}
+
+#[cfg(not(windows))]
+fn is_marked_hidden(_entry: &std::fs::DirEntry) -> bool {
+    false
+}
+
+/// Windows says it with an attribute rather than with the name. System files
+/// count, as they do in Explorer.
+#[cfg(windows)]
+fn is_marked_hidden(entry: &std::fs::DirEntry) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_SYSTEM};
+
+    entry.metadata().is_ok_and(|meta| meta.file_attributes() & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM) != 0)
+}
+
+/// The drives there are, as directories to open.
+///
+/// Asked of the system rather than found by looking at each letter: looking at
+/// a network drive whose server is gone takes many seconds to fail.
+#[cfg(windows)]
+fn drives() -> Vec<BrowserEntry> {
+    // SAFETY: takes nothing and returns a number, one bit per letter.
+    let mask = unsafe { windows_sys::Win32::Storage::FileSystem::GetLogicalDrives() };
+    (b'A'..=b'Z')
+        .enumerate()
+        .filter(|(bit, _)| mask & (1 << bit) != 0)
+        .map(|(_, letter)| BrowserEntry { name: format!(r"{}:\", char::from(letter)), is_dir: true, size: 0 })
+        .collect()
+}
+
+#[cfg(not(windows))]
+fn typed_local_path(path: String) -> String {
+    path
+}
+
+/// Windows takes `/` as well, but everything the panes do with a path joins it
+/// with `\`. And `D:` on its own means wherever on that drive the process
+/// happens to be, which is not what anybody types it for.
+#[cfg(windows)]
+fn typed_local_path(path: String) -> String {
+    let path = path.replace('/', r"\");
+    if path.len() == 2 && path.ends_with(':') { path + r"\" } else { path }
+}
+
+/// Where the local pane opens when nothing is remembered.
+///
+/// The root on unix (#37), which leads everywhere. On Windows no root does, so
+/// it is the user's own directory.
+pub fn default_local_dir() -> PathBuf {
+    #[cfg(windows)]
+    if let Some(dirs) = directories::BaseDirs::new() {
+        return dirs.home_dir().to_path_buf();
+    }
+    PathBuf::from("/")
 }
 
 /// Joins a name from a listing onto a remote directory.
@@ -610,6 +688,75 @@ mod tests {
 
     fn press(state: &mut FileBrowserState, code: KeyCode) -> FileBrowserOutcome {
         state.handle_key(KeyEvent::from(code))
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_keys_lead_from_one_drive_to_the_others_and_back() {
+        let mut state = browser();
+        state.go_to(r"C:\".into());
+        assert!(state.local.error.is_none(), "{:?}", state.local.error);
+
+        press(&mut state, KeyCode::Backspace);
+        assert!(state.at_drives());
+        let names: Vec<&str> = state.local.entries.iter().map(|e| e.name.as_str()).collect();
+        assert!(names.contains(&r"C:\"), "{names:?}");
+        let rendered = render(&mut state, 100, 40);
+        assert!(rendered.contains(EN.file_browser_drives));
+        assert!(rendered.contains(r"C:\ ") && !rendered.contains(r"C:\/"));
+
+        // There is nothing above the drives.
+        press(&mut state, KeyCode::Backspace);
+        assert!(state.at_drives());
+
+        while state.local.selected_entry().unwrap().name != r"C:\" {
+            press(&mut state, KeyCode::Down);
+        }
+        press(&mut state, KeyCode::Enter);
+        assert_eq!(state.local.cwd, r"C:\");
+        assert!(!state.local.entries.is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_typed_windows_path_can_be_spelled_any_way() {
+        for (typed, path) in [
+            ("D:", r"D:\"),
+            (r"D:\", r"D:\"),
+            ("C:/Users/ada", r"C:\Users\ada"),
+            ("//server/share/", r"\\server\share\"),
+            (r"\\server\share\", r"\\server\share\"),
+        ] {
+            assert_eq!(typed_local_path(typed.to_string()), path);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_file_windows_hides_is_hidden() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_HIDDEN;
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("plain"), b"").unwrap();
+        std::fs::write(dir.path().join(".dotted"), b"").unwrap();
+        let mut hidden = std::fs::OpenOptions::new();
+        hidden.write(true).create(true).attributes(FILE_ATTRIBUTE_HIDDEN).open(dir.path().join("marked")).unwrap();
+
+        let names = |show_hidden| {
+            let mut names: Vec<_> = read_local_dir(dir.path(), show_hidden).unwrap().into_iter().map(|e| e.name).collect();
+            names.sort();
+            names
+        };
+        assert_eq!(names(false), ["plain"]);
+        assert_eq!(names(true), [".dotted", "marked", "plain"]);
+    }
+
+    #[test]
+    fn the_local_pane_opens_somewhere_that_exists() {
+        let dir = default_local_dir();
+        assert!(dir.is_dir());
+        assert_eq!(dir == Path::new("/"), cfg!(not(windows)));
     }
 
     #[test]

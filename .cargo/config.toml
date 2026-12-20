@@ -1,0 +1,5 @@
+# Links the C runtime into the exe, so that it runs on a Windows without the
+# Visual C++ redistributable. Here rather than in the release workflow, so that
+# every build is the one that ships.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

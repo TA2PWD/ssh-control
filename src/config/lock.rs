@@ -8,13 +8,19 @@
 //! letting only one instance hold an open vault at a time.
 //!
 //! **It is an advisory lock on a sibling file, not on the vault itself.** Both
-//! halves of that matter. `flock` is released by the kernel when the process
-//! dies, so a crash or a `kill -9` cannot strand the lock the way a marker file
-//! would. And it has to be a *sibling*: the vault is replaced by a rename on
-//! every save, so a descriptor held on `config.enc` would end up pinning an
-//! unlinked inode that no later instance could ever contend with.
+//! halves of that matter. The lock (`flock` on unix, `LockFileEx` on Windows)
+//! is released by the kernel when the process dies, so a crash or a `kill -9`
+//! cannot strand it the way a marker file would. And it has to be a *sibling*:
+//! the vault is replaced by a rename on every save, so a descriptor held on
+//! `config.enc` would end up pinning an unlinked inode that no later instance
+//! could ever contend with.
+//!
+//! On Windows the lock is mandatory rather than advisory: nobody else can read
+//! a locked file. That is harmless only because it is never on `config.enc`,
+//! so a backup, or anything else that reads the vault, is not blocked by a
+//! running instance.
 
-use std::fs::{File, OpenOptions};
+use std::fs::{File, OpenOptions, TryLockError};
 use std::path::Path;
 
 use crate::error::{AppError, Result};
@@ -76,13 +82,11 @@ impl VaultLock {
 }
 
 fn take_exclusive(file: &File) -> Result<()> {
-    use rustix::fs::{FlockOperation, flock};
-
-    match flock(file, FlockOperation::NonBlockingLockExclusive) {
+    match file.try_lock() {
         Ok(()) => Ok(()),
         // The one error that is not a failure: somebody else is running.
-        Err(e) if e == rustix::io::Errno::WOULDBLOCK => Err(AppError::VaultInUse),
-        Err(e) => Err(AppError::Io(std::io::Error::from(e))),
+        Err(TryLockError::WouldBlock) => Err(AppError::VaultInUse),
+        Err(TryLockError::Error(e)) => Err(AppError::Io(e)),
     }
 }
 

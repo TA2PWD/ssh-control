@@ -10,9 +10,10 @@
 //! of the copy loop would have to run while a `&mut SftpClient` is held over a
 //! half-written file, which is where this feature goes wrong.
 
+use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::ops::ControlFlow;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use tokio::io::{AsyncRead, AsyncWrite};
 
@@ -30,6 +31,11 @@ const CHUNK: usize = super::sftp::wire::CHUNK;
 /// the only honest way to say "this is not finished yet".
 const PART_SUFFIX: &str = ".part";
 
+/// Whether `README` and `readme` are one file here. It is the volume that
+/// decides, really, but asking once too often on a macOS volume that tells them
+/// apart is cheaper than losing a file on one that does not.
+const FOLDS_CASE: bool = cfg!(any(windows, target_os = "macos"));
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Direction {
     Upload,
@@ -44,6 +50,9 @@ pub enum SkipReason {
     /// back up its own tree, and detecting that needs identity information
     /// SFTP v3 does not provide.
     Symlink,
+    /// The server's name for it is not a name a file can safely have here. Not
+    /// renamed: a file under another name is one the user will not find.
+    InvalidLocalName,
 }
 
 #[derive(Clone, Debug)]
@@ -61,7 +70,7 @@ impl TransferItem {
     /// The name shown while this item is being copied — the destination's last
     /// component, which is what the user is watching appear.
     pub fn display_name(&self) -> &str {
-        self.dst.rsplit('/').next().unwrap_or(&self.dst)
+        self.dst.rsplit(std::path::is_separator).next().unwrap_or(&self.dst)
     }
 }
 
@@ -69,9 +78,30 @@ impl TransferItem {
 pub struct TransferPlan {
     pub items: Vec<TransferItem>,
     pub total_bytes: u64,
+    /// The local files the plan already writes, with their case folded.
+    claimed: HashSet<String>,
 }
 
 impl TransferPlan {
+    /// Notes a local file the plan is going to write. `false` when an earlier
+    /// item already writes the same one, which no look at the disk can tell:
+    /// neither of them is there yet.
+    fn claim(&mut self, dst: &str) -> bool {
+        !FOLDS_CASE || self.claimed.insert(dst.to_lowercase())
+    }
+
+    /// Lists a remote entry that has no place it could safely be written to.
+    fn refuse(&mut self, src: String) {
+        self.items.push(TransferItem {
+            src,
+            dst: String::new(),
+            is_dir: false,
+            size: 0,
+            exists: false,
+            skip: Some(SkipReason::InvalidLocalName),
+        });
+    }
+
     /// Indices of the files that would overwrite something. Directories are not
     /// conflicts: merging into an existing directory is the normal case.
     pub fn conflicts(&self) -> Vec<usize> {
@@ -109,6 +139,8 @@ pub struct TransferSummary {
     pub files: usize,
     pub bytes: u64,
     pub skipped: usize,
+    /// The server's names for what `SkipReason::InvalidLocalName` left out.
+    pub invalid_names: Vec<String>,
     pub failures: Vec<String>,
     pub cancelled: bool,
 }
@@ -130,8 +162,16 @@ where
     let mut plan = TransferPlan::default();
 
     for (src, is_dir) in sources {
-        let name = last_component(src);
-        let dst = join(direction, dest_dir, name);
+        let dst = match direction {
+            Direction::Upload => remote_child(dest_dir, local_name(src)),
+            Direction::Download => match local_child(dest_dir, last_component(src)) {
+                Some(dst) => dst,
+                None => {
+                    plan.refuse(src.clone());
+                    continue;
+                }
+            },
+        };
         if *is_dir {
             match direction {
                 Direction::Upload => walk_local(sftp, src, &dst, &mut plan, &mut on_event).await?,
@@ -251,7 +291,10 @@ where
 
         for entry in entries {
             let child_src = if dir.ends_with('/') { format!("{dir}{}", entry.name) } else { format!("{dir}/{}", entry.name) };
-            let child_dst = format!("{dst_dir}/{}", entry.name);
+            let Some(child_dst) = local_child(&dst_dir, &entry.name) else {
+                plan.refuse(child_src);
+                continue;
+            };
             match entry.kind {
                 FileKind::Dir => queue.push((child_src, child_dst)),
                 FileKind::Symlink => plan.items.push(TransferItem {
@@ -287,7 +330,7 @@ where
 {
     let exists = match direction {
         Direction::Upload => sftp.try_stat(&dst).await.unwrap_or(None).is_some(),
-        Direction::Download => Path::new(&dst).exists(),
+        Direction::Download => !plan.claim(&dst) || Path::new(&dst).exists(),
     };
 
     plan.total_bytes += size;
@@ -322,6 +365,9 @@ where
     for (index, item) in plan.items.iter().enumerate() {
         if let Some(reason) = item.skip {
             summary.skipped += 1;
+            if reason == SkipReason::InvalidLocalName {
+                summary.invalid_names.push(last_component(&item.src).to_string());
+            }
             if on_event(TransferEvent::ItemSkipped { index, reason }).is_break() {
                 summary.cancelled = true;
                 return summary;
@@ -531,21 +577,64 @@ where
     }
 }
 
-/// Joins a destination path. Remote paths are always `/`-separated; local ones
-/// go through `Path` so the platform decides.
-fn join(direction: Direction, dir: &str, name: &str) -> String {
-    match direction {
-        Direction::Upload => {
-            if dir.ends_with('/') {
-                format!("{dir}{name}")
-            } else {
-                format!("{dir}/{name}")
-            }
-        }
-        Direction::Download => Path::new(dir).join(name).to_string_lossy().into_owned(),
+/// Joins a destination path on the server, where they are always
+/// `/`-separated.
+fn remote_child(dir: &str, name: &str) -> String {
+    if dir.ends_with('/') { format!("{dir}{name}") } else { format!("{dir}/{name}") }
+}
+
+/// Where a file the server calls `name` goes in a local directory, or `None`
+/// when it has no business being written at all.
+///
+/// The name is the server's to choose, and a hostile one chooses it to be
+/// written somewhere else: `../../.bashrc`, or on Windows, where a backslash
+/// separates too, `..\..\` and on into the startup folder. So the result has to
+/// be the directory plus exactly one ordinary name, which is checked on the
+/// joined path and on every platform.
+fn local_child(dir: &str, name: &str) -> Option<String> {
+    #[cfg(windows)]
+    if !is_windows_file_name(name) {
+        return None;
+    }
+
+    let path = Path::new(dir).join(name);
+    let mut added = path.strip_prefix(dir).ok()?.components();
+    match (added.next(), added.next()) {
+        (Some(Component::Normal(only)), None) if only == name => Some(path.to_string_lossy().into_owned()),
+        _ => None,
     }
 }
 
+/// Whether Windows would give a file exactly this name.
+///
+/// Everything refused here is a legal name on the server that Windows reads as
+/// something else: a path, a stream inside another file (`a:b`), a device
+/// (`NUL`, `com1.txt`), or a different name, since it drops a dot or a space
+/// from the end without saying so.
+#[cfg(any(windows, test))]
+fn is_windows_file_name(name: &str) -> bool {
+    const DEVICES: [&str; 6] = ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"];
+
+    if name.is_empty() || name.ends_with(['.', ' ']) {
+        return false;
+    }
+    if name.chars().any(|c| c < ' ' || r#"\/:<>"|?*"#.contains(c)) {
+        return false;
+    }
+
+    let stem = name.split('.').next().unwrap_or(name).trim_end_matches(' ').to_uppercase();
+    let numbered = stem.strip_prefix("COM").or_else(|| stem.strip_prefix("LPT"));
+    // The superscript digits count as well: they are digits in Latin-1.
+    let is_port = numbered.is_some_and(|n| n.chars().count() == 1 && n.contains(|c| "123456789¹²³".contains(c)));
+    !(is_port || DEVICES.contains(&stem.as_str()))
+}
+
+/// The name of a local file or directory, by the platform's own rules.
+fn local_name(path: &str) -> &str {
+    Path::new(path).file_name().and_then(|name| name.to_str()).unwrap_or_else(|| last_component(path))
+}
+
+/// The name at the end of a path on the server.
 fn last_component(path: &str) -> &str {
     path.trim_end_matches('/').rsplit('/').next().unwrap_or(path)
 }
@@ -559,12 +648,46 @@ mod tests {
         assert_eq!(last_component("/srv/www/index.html"), "index.html");
         assert_eq!(last_component("/srv/www/"), "www");
         assert_eq!(last_component("plain"), "plain");
+
+        let local = Path::new("www").join("index.html");
+        assert_eq!(local_name(&local.to_string_lossy()), "index.html");
+        // To the server a backslash is part of the name, whatever it is here.
+        assert_eq!(last_component(r"/srv/a\b"), r"a\b");
+    }
+
+    #[test]
+    fn a_name_from_the_server_cannot_leave_the_directory() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = dir.path().to_string_lossy();
+        assert_eq!(local_child(&dir, "a.txt").map(PathBuf::from), Some(Path::new(&*dir).join("a.txt")));
+        for name in ["..", ".", "", "/", "../x", "../../.bashrc", "a/../../x", "a/b", "a/", "/etc/passwd"] {
+            assert_eq!(local_child(&dir, name), None, "{name:?}");
+        }
+    }
+
+    #[test]
+    fn names_windows_would_read_as_something_else_are_refused() {
+        let refused: &[&[&str]] = &[
+            &[r"..\..\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup\x.bat", r"a\b", r"\x", "a/b"],
+            // A stream inside `a`, and paths that start at a drive.
+            &["a:b", "C:x", r"C:\x"],
+            &["a<b", "a>b", "a\"b", "a|b", "a?b", "a*b", "a\nb", "a\0b", "a\x1fb"],
+            &["a.", "a ", "a. ", "...", " "],
+            &["CON", "con", "Nul.txt", "aux.tar.gz", "PRN", "COM1", "com9.log", "LPT3", "LPT¹", "NUL .txt", "CONIN$"],
+            &[""],
+        ];
+        for name in refused.iter().copied().flatten() {
+            assert!(!is_windows_file_name(name), "{name:?} should be refused");
+        }
+        for name in ["a", ".bashrc", "a b", "CONSOLE", "COM10", "COM0", "com", "null", "a.con", "ğüş.txt", "a'b", "[1]"] {
+            assert!(is_windows_file_name(name), "{name:?} should be allowed");
+        }
     }
 
     #[test]
     fn remote_destinations_never_double_their_separator() {
-        assert_eq!(join(Direction::Upload, "/srv", "a"), "/srv/a");
-        assert_eq!(join(Direction::Upload, "/", "a"), "/a");
+        assert_eq!(remote_child("/srv", "a"), "/srv/a");
+        assert_eq!(remote_child("/", "a"), "/a");
     }
 
     fn item(dst: &str, is_dir: bool, size: u64, exists: bool) -> TransferItem {
@@ -583,6 +706,7 @@ mod tests {
                 TransferItem { skip: Some(SkipReason::Symlink), ..item("link", false, 0, true) },
             ],
             total_bytes: 30,
+            ..Default::default()
         };
         assert_eq!(plan.conflicts(), vec![1]);
     }
@@ -594,6 +718,7 @@ mod tests {
         let mut plan = TransferPlan {
             items: vec![item("dir", true, 0, false), item("a", false, 10, false), item("b", false, 20, false)],
             total_bytes: 30,
+            ..Default::default()
         };
         assert_eq!(plan.planned_bytes(), 30);
         assert_eq!(plan.file_count(), 2);
@@ -810,6 +935,48 @@ mod tests {
         assert!(!dir.path().join("data.bin.part").exists(), "the partial file is renamed, not left");
     }
 
+    /// What the server offers under a name that leads elsewhere is not
+    /// written, and the rest of the selection still is.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_hostile_name_is_left_out_of_a_download_and_named_in_the_summary() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let inner = dir.path().join("downloads");
+        std::fs::create_dir(&inner).expect("mkdir");
+
+        let files: fake::Files = Arc::new(Mutex::new(HashMap::new()));
+        for path in [r"/srv/..\x.bat", "/srv/good.txt"] {
+            files.lock().expect("lock").insert(path.to_string(), b"data".to_vec());
+        }
+        let mut sftp = client(files).await;
+
+        let sources = vec![(r"/srv/..\x.bat".to_string(), false), ("/srv/good.txt".to_string(), false)];
+        let plan = plan(&mut sftp, Direction::Download, &sources, &inner.to_string_lossy(), no_cancel).await.expect("plan");
+        let summary = run(&mut sftp, Direction::Download, &plan, no_cancel).await;
+
+        assert_eq!((summary.files, summary.skipped), (1, 1));
+        assert_eq!(summary.invalid_names, [r"..\x.bat"]);
+        assert!(!dir.path().join("x.bat").exists(), "nothing outside the directory");
+        assert!(inner.join("good.txt").exists());
+    }
+
+    /// Neither is on disk while the plan is made, so without the plan's own
+    /// memory the second would replace the first unasked.
+    #[tokio::test]
+    async fn two_names_for_one_local_file_are_a_conflict() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let files: fake::Files = Arc::new(Mutex::new(HashMap::new()));
+        for path in ["/srv/README", "/srv/readme"] {
+            files.lock().expect("lock").insert(path.to_string(), b"data".to_vec());
+        }
+        let mut sftp = client(files).await;
+
+        let sources = vec![("/srv/README".to_string(), false), ("/srv/readme".to_string(), false)];
+        let plan = plan(&mut sftp, Direction::Download, &sources, &dir.path().to_string_lossy(), no_cancel).await.expect("plan");
+        let expected: &[usize] = if FOLDS_CASE { &[1] } else { &[] };
+        assert_eq!(plan.conflicts(), expected);
+    }
+
     /// The point of the `.part` policy: a cancelled transfer leaves nothing at
     /// the destination that could be mistaken for a complete file.
     #[tokio::test]
@@ -903,6 +1070,8 @@ mod tests {
         assert!(dirs.contains(&"/srv/site/assets"));
         let first_file = plan.items.iter().position(|i| !i.is_dir).expect("a file");
         assert!(plan.items[..first_file].iter().any(|i| i.is_dir), "directories come before their contents");
+        // Making one on Windows takes a privilege the tests do not have.
+        #[cfg(unix)]
         assert!(plan.items.iter().any(|i| i.skip == Some(SkipReason::Symlink)), "the symlink is a skip");
 
         let summary = run(&mut sftp, Direction::Upload, &plan, no_cancel).await;

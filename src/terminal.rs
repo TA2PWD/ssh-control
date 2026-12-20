@@ -11,7 +11,6 @@ use crossterm::execute;
 use crossterm::terminal::{Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen, supports_keyboard_enhancement};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
-use tokio::signal::unix::{SignalKind, signal};
 
 use crate::error::{AppError, Result};
 
@@ -93,22 +92,30 @@ impl TerminalGuard {
         self.undo.plain_keys().map_err(AppError::Io)
     }
 
-    /// Routes `SIGTERM` and `SIGHUP` into the same teardown `Drop` performs,
-    /// then re-raises so the exit status still reports the signal.
+    /// Routes what ends the process from outside into the same teardown `Drop`
+    /// performs, then dies of it, so the exit status still says what happened.
     ///
-    /// Both are fatal by default, so the process dies without unwinding: no
+    /// All of it is fatal by default, so the process dies without unwinding: no
     /// `Drop`, no atexit, and the terminal is left on the alternate screen in
     /// raw mode — `kill`, a closed window, a logout or a `systemctl stop` all
     /// left the user blind-typing `stty sane` (#63). Terminal modes live on the
-    /// tty and outlive the process that set them, so nothing else cleans this
-    /// up.
+    /// tty, or the console, and outlive the process that set them, so nothing
+    /// else cleans this up.
+    ///
+    /// On unix that is `SIGTERM` and `SIGHUP`, re-raised afterwards. On Windows
+    /// it is the console control events: `Ctrl+Break`, a closed console, and
+    /// the end of the login session. `Ctrl+C` is neither: in raw mode it is a
+    /// key on both.
     ///
     /// The panic path is separate: the hooks installed by `init` restore the
     /// terminal before the message is printed.
     ///
     /// Must be called from inside the runtime — registration goes through
     /// tokio's signal driver.
+    #[cfg(unix)]
     pub fn restore_on_fatal_signal(&self) -> Result<()> {
+        use tokio::signal::unix::{SignalKind, signal};
+
         let mut term = signal(SignalKind::terminate()).map_err(AppError::Io)?;
         let mut hup = signal(SignalKind::hangup()).map_err(AppError::Io)?;
         let undo = Arc::clone(&self.undo);
@@ -130,6 +137,40 @@ impl TerminalGuard {
                 libc::signal(signum, libc::SIG_DFL);
                 libc::raise(signum);
             }
+        });
+        Ok(())
+    }
+
+    /// See the unix version for the why.
+    ///
+    /// The system gives a process about five seconds after a close and less
+    /// after a logoff, which is plenty for a few escape sequences. It is not
+    /// enough to count on for a vault save, so none may be started from here.
+    #[cfg(windows)]
+    pub fn restore_on_fatal_signal(&self) -> Result<()> {
+        use tokio::signal::windows::{ctrl_break, ctrl_close, ctrl_logoff, ctrl_shutdown};
+
+        /// `STATUS_CONTROL_C_EXIT`: what the default handler exits with. There
+        /// is no event to raise again, so the status is all there is to keep.
+        const CONTROL_EVENT_EXIT: u32 = 0xC000_013A;
+
+        let mut on_break = ctrl_break().map_err(AppError::Io)?;
+        let mut on_close = ctrl_close().map_err(AppError::Io)?;
+        let mut on_logoff = ctrl_logoff().map_err(AppError::Io)?;
+        let mut on_shutdown = ctrl_shutdown().map_err(AppError::Io)?;
+        let undo = Arc::clone(&self.undo);
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = on_break.recv() => {}
+                _ = on_close.recv() => {}
+                _ = on_logoff.recv() => {}
+                _ = on_shutdown.recv() => {}
+            }
+            // First, because it puts back the modes a full-screen session
+            // found, and those are the raw ones `restore` then undoes.
+            crate::ssh::pty_bridge::restore_console();
+            restore(&undo);
+            std::process::exit(CONTROL_EVENT_EXIT as i32);
         });
         Ok(())
     }
@@ -207,9 +248,53 @@ fn restore(undo: &Undo) {
 /// that a terminal may report releases as well.
 pub fn read_key() -> Result<Option<KeyEvent>> {
     Ok(match event::read().map_err(AppError::Io)? {
-        Event::Key(key) if key.kind == KeyEventKind::Press => Some(familiar(key)),
+        Event::Key(key) if key.kind == KeyEventKind::Press => Some(familiar(without_altgr(key))),
         _ => None,
     })
+}
+
+/// Takes `Ctrl` and `Alt` off a character that was typed with `AltGr`.
+///
+/// Windows reports `AltGr` as the two of them held together. On a Turkish
+/// keyboard `[` takes `AltGr`, and a `Ctrl+[` is `Esc`, so a password with a
+/// bracket in it closed the form. A pasted `i` comes the same way there, and a
+/// `Ctrl+I` is `Tab`.
+///
+/// `Ctrl+Alt` with a letter is also something to press on purpose, in a session
+/// pane, so for those the keyboard layout is asked which of the two it was.
+fn without_altgr(mut key: KeyEvent) -> KeyEvent {
+    let both = KeyModifiers::CONTROL | KeyModifiers::ALT;
+    if cfg!(windows)
+        && let KeyCode::Char(c) = key.code
+        && key.modifiers.contains(both)
+        && (!c.is_ascii_alphabetic() || takes_altgr(c))
+    {
+        key.modifiers.remove(both);
+    }
+    key
+}
+
+#[cfg(not(windows))]
+fn takes_altgr(_c: char) -> bool {
+    false
+}
+
+/// Whether the keyboard layout types this character with `AltGr`.
+#[cfg(windows)]
+fn takes_altgr(c: char) -> bool {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::VkKeyScanW;
+
+    /// `Ctrl` and `Alt`, in the high byte, which is all ones for a character
+    /// that is not on the layout at all.
+    const CTRL_ALT: u8 = 2 | 4;
+
+    let mut units = [0; 2];
+    let [unit] = *c.encode_utf16(&mut units) else {
+        return true;
+    };
+    // SAFETY: takes a number and returns one.
+    let [_, shift] = unsafe { VkKeyScanW(unit) }.to_le_bytes();
+    shift & CTRL_ALT == CTRL_ALT
 }
 
 /// Undoes what `enhance_keys` changes about keys that worked without it.
@@ -264,6 +349,21 @@ mod tests {
         assert_eq!(ctrl('ы'), (KeyCode::Char('s'), KeyModifiers::CONTROL));
         assert_eq!(ctrl('с'), (KeyCode::Char('c'), KeyModifiers::CONTROL));
         assert_eq!(ctrl('ь'), (KeyCode::Enter, KeyModifiers::NONE));
+    }
+
+    /// As Windows reports them, next to a `Ctrl` that is one.
+    #[cfg(windows)]
+    #[test]
+    fn a_character_typed_with_altgr_is_text() {
+        let press = |c, modifiers| {
+            let key = familiar(without_altgr(KeyEvent::new(KeyCode::Char(c), modifiers)));
+            (key.code, key.modifiers)
+        };
+        for c in ['[', '@', '{', '\\', '€', 'ą'] {
+            assert_eq!(press(c, KeyModifiers::CONTROL | KeyModifiers::ALT), (KeyCode::Char(c), KeyModifiers::NONE));
+        }
+        assert_eq!(press('[', KeyModifiers::CONTROL), (KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(press('b', KeyModifiers::ALT), (KeyCode::Char('b'), KeyModifiers::ALT));
     }
 
     /// Text is text, and the key this was all for arrives as it is.

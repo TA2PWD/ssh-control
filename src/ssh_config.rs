@@ -14,7 +14,9 @@
 //! a crate parsing a file that names the user's private keys is not a small
 //! thing to add.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+use directories::BaseDirs;
 
 /// One `Host` block, already resolved against the wildcard defaults.
 ///
@@ -47,19 +49,30 @@ impl SshConfigHost {
 }
 
 /// The account `ssh` would use with no `User` line. `"root"` is a last resort
-/// for an environment with no `USER` at all — the form's own default, and
-/// visible on the row before anything is imported.
+/// for an environment that names no user at all — the form's own default, and
+/// visible on the row before anything is imported. `USERNAME` is what Windows
+/// calls `USER`.
 fn local_user() -> String {
-    std::env::var("USER").ok().filter(|u| !u.is_empty()).unwrap_or_else(|| "root".to_string())
+    user_from(|name| std::env::var(name).ok())
 }
 
-/// `$HOME/.ssh/config`, or `None` when there is no home directory to look in.
+fn user_from(env: impl Fn(&str) -> Option<String>) -> String {
+    ["USER", "USERNAME"]
+        .into_iter()
+        .filter_map(env)
+        .find(|user| !user.is_empty())
+        .unwrap_or_else(|| "root".to_string())
+}
+
+/// `~/.ssh/config`, or `None` when there is no home directory to look in.
 pub fn default_path() -> Option<PathBuf> {
     home_dir().map(|home| home.join(".ssh").join("config"))
 }
 
+/// `HOME` on unix and the profile directory on Windows, where `HOME` is only
+/// set inside things like Git Bash.
 fn home_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME").filter(|h| !h.is_empty()).map(PathBuf::from)
+    BaseDirs::new().map(|dirs| dirs.home_dir().to_path_buf())
 }
 
 /// Settings that apply to every block, gathered from `Host *`.
@@ -105,6 +118,10 @@ enum Block {
 /// - **`Include` is ignored.** Following it means globbing, recursion and a
 ///   depth limit. If it matters it is a follow-up, not a silent half-job.
 pub fn parse(text: &str) -> Vec<SshConfigHost> {
+    parse_with_home(text, home_dir().as_deref())
+}
+
+fn parse_with_home(text: &str, home: Option<&Path>) -> Vec<SshConfigHost> {
     let mut defaults = Defaults::default();
     let mut hosts: Vec<SshConfigHost> = Vec::new();
     let mut block = Block::Preamble;
@@ -126,7 +143,7 @@ pub fn parse(text: &str) -> Vec<SshConfigHost> {
             Block::Preamble | Block::Wildcard => match keyword.as_str() {
                 "user" => defaults.user = Some(value.to_string()),
                 "port" => defaults.port = value.parse().ok(),
-                "identityfile" => defaults.identity_file = Some(expand_tilde(value)),
+                "identityfile" => defaults.identity_file = Some(key_path(value, home)),
                 _ => {}
             },
             Block::Host(entry) => match keyword.as_str() {
@@ -140,7 +157,7 @@ pub fn parse(text: &str) -> Vec<SshConfigHost> {
                 // several and tries each; the vault holds one path, and the
                 // first is the one the user meant.
                 "identityfile" if entry.identity_file.is_none() => {
-                    entry.identity_file = Some(expand_tilde(value));
+                    entry.identity_file = Some(key_path(value, home));
                 }
                 _ => {}
             },
@@ -214,17 +231,35 @@ fn split_line(line: &str) -> Option<(String, &str)> {
     Some((keyword.to_ascii_lowercase(), value))
 }
 
+/// The path an `IdentityFile` line names.
+///
+/// The quotes are OpenSSH's syntax rather than part of the path, and the only
+/// way to write one with a space in it — which on Windows is every key of a
+/// user whose profile is called `C:\Users\Ada Lovelace`.
+fn key_path(value: &str, home: Option<&Path>) -> String {
+    let unquoted = value.strip_prefix('"').and_then(|v| v.strip_suffix('"'));
+    expand_tilde(unquoted.unwrap_or(value), home)
+}
+
 /// Expands a leading `~`. Anything else is left exactly as written — a path is
 /// the user's to spell, and rewriting one we did not have to would be a way to
 /// point at the wrong key.
-fn expand_tilde(path: &str) -> String {
-    let Some(rest) = path.strip_prefix("~/") else {
+fn expand_tilde(path: &str, home: Option<&Path>) -> String {
+    let (Some(rest), Some(home)) = (after_tilde(path), home) else {
         return path.to_string();
     };
-    match home_dir() {
-        Some(home) => home.join(rest).to_string_lossy().into_owned(),
-        None => path.to_string(),
-    }
+    // Component by component, so that Windows does not end up with both kinds
+    // of separator in one path.
+    let mut full = home.to_path_buf();
+    full.extend(Path::new(rest).components());
+    full.to_string_lossy().into_owned()
+}
+
+/// What follows `~/`, or `~\` where that is a separator. On unix a backslash
+/// is an ordinary character in a filename.
+fn after_tilde(path: &str) -> Option<&str> {
+    let rest = path.strip_prefix('~')?;
+    rest.strip_prefix(std::path::is_separator)
 }
 
 #[cfg(test)]
@@ -318,7 +353,48 @@ Host *
     #[test]
     fn the_first_identity_file_in_a_block_is_the_one_kept() {
         let db = get("db");
-        assert!(db.identity_file.as_deref().unwrap().ends_with("/.ssh/id_db"), "got {:?}", db.identity_file);
+        let key = Path::new(db.identity_file.as_deref().unwrap());
+        assert!(key.ends_with(".ssh/id_db"), "got {:?}", db.identity_file);
+    }
+
+    fn key_of(line: &str, home: &Path) -> String {
+        let hosts = parse_with_home(&format!("Host a\n    IdentityFile {line}\n"), Some(home));
+        hosts[0].identity_file.clone().expect("a key")
+    }
+
+    #[test]
+    fn a_tilde_is_the_home_directory() {
+        let home = Path::new("home").join("ada");
+        let key = home.join(".ssh").join("id_work").to_string_lossy().into_owned();
+        assert_eq!(key_of("~/.ssh/id_work", &home), key);
+        assert_eq!(key_of("\"~/.ssh/id_work\"", &home), key, "the quotes are syntax, not part of the path");
+
+        let backslashes = key_of(r"~\.ssh\id_work", &home);
+        if cfg!(windows) {
+            assert_eq!(backslashes, key);
+        } else {
+            assert_eq!(backslashes, r"~\.ssh\id_work", "a legal filename on unix");
+        }
+    }
+
+    #[test]
+    fn any_other_path_is_left_as_it_was_written() {
+        let home = Path::new("home");
+        for path in ["/etc/keys/id", "keys/id", "~ada/.ssh/id", r"C:\Users\ada\.ssh\id", "C:/Users/ada/.ssh/id", r"\\nas\keys\id"] {
+            assert_eq!(key_of(path, home), path);
+        }
+        assert_eq!(key_of(r#""C:\Users\Ada Lovelace\.ssh\id""#, home), r"C:\Users\Ada Lovelace\.ssh\id");
+    }
+
+    #[test]
+    fn the_account_is_the_one_the_system_names() {
+        let env = |set: &'static [(&str, &str)]| {
+            move |name: &str| set.iter().find(|(key, _)| *key == name).map(|(_, value)| value.to_string())
+        };
+        assert_eq!(user_from(env(&[("USER", "ada"), ("USERNAME", "other")])), "ada");
+        assert_eq!(user_from(env(&[("USERNAME", "ada")])), "ada");
+        assert_eq!(user_from(env(&[("USER", ""), ("USERNAME", "ada")])), "ada");
+        assert_eq!(user_from(env(&[])), "root");
     }
 
     /// A block naming no key is the one that becomes agent auth downstream, so

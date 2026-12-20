@@ -56,9 +56,16 @@ pub struct ConfigStore {
 }
 
 impl ConfigStore {
+    /// Where the vault is without a `--config`. Never to be changed: a vault
+    /// that is somewhere else looks like a first run.
+    ///
+    /// "Local" only means something on Windows, where the plain config
+    /// directory is the one that roams with a domain profile. A vault bound to
+    /// this device has no business on another, and elsewhere the two are one
+    /// directory.
     pub fn resolve_default_path() -> Result<PathBuf> {
         let dirs = ProjectDirs::from("", "", "ssh-control").ok_or(AppError::NoConfigDir)?;
-        Ok(dirs.config_dir().join(CONFIG_FILE_NAME))
+        Ok(dirs.config_local_dir().join(CONFIG_FILE_NAME))
     }
 
     pub fn new(path: PathBuf) -> Self {
@@ -343,7 +350,7 @@ fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
         }
     }
 
-    if let Err(e) = fs::rename(&tmp_path, path) {
+    if let Err(e) = replace(&tmp_path, path) {
         let _ = fs::remove_file(&tmp_path);
         return Err(AppError::Io(e));
     }
@@ -359,24 +366,142 @@ fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+#[cfg(not(windows))]
+fn replace(from: &Path, to: &Path) -> std::io::Result<()> {
+    fs::rename(from, to)
+}
+
+/// Windows refuses to rename over a file that another process has open without
+/// sharing deletion, and a virus scanner or the search indexer does exactly
+/// that for a moment after a write. The vault is saved on every connect, so
+/// without a second try that moment would be a save error the user can see.
+#[cfg(windows)]
+fn replace(from: &Path, to: &Path) -> std::io::Result<()> {
+    retry_while_held(|| fs::rename(from, to))
+}
+
+/// Bounded, because the same errors are also what a directory the user may not
+/// write to answers, and that one has to be reported.
+#[cfg(windows)]
+fn retry_while_held(mut attempt: impl FnMut() -> std::io::Result<()>) -> std::io::Result<()> {
+    const RETRIES: u32 = 5;
+    const PAUSE: std::time::Duration = std::time::Duration::from_millis(50);
+    /// Not an `ErrorKind` of its own, unlike `ERROR_ACCESS_DENIED`.
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+
+    for _ in 0..RETRIES {
+        match attempt() {
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied || e.raw_os_error() == Some(ERROR_SHARING_VIOLATION) => {
+                std::thread::sleep(PAUSE);
+            }
+            done => return done,
+        }
+    }
+    attempt()
+}
+
 fn tmp_sibling(path: &Path) -> PathBuf {
     let mut name = path.file_name().unwrap_or_default().to_os_string();
     name.push(".tmp");
     path.with_file_name(name)
 }
 
-/// The config directory is the user's own and nobody else's business. No
-/// `cfg` pair around these any more: the crate is unix-only (see `lib.rs`), and
-/// the no-op stubs that used to sit here implied a portability that never
-/// existed while quietly promising permissions nothing would have applied.
+/// The config directory is the user's own and nobody else's business.
+#[cfg(unix)]
 fn set_dir_permissions(path: &Path) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
     Ok(())
 }
 
+#[cfg(unix)]
 fn set_file_permissions(path: &Path) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
     Ok(())
+}
+
+/// Nothing is set on Windows, and nothing is pretended: the default vault
+/// directory is inside the user's profile, and what protects it is the access
+/// list it inherits from there, which lets in the user, SYSTEM and the
+/// Administrators group. A vault that `--config` puts outside the profile gets
+/// whatever its own directory grants.
+#[cfg(windows)]
+fn set_dir_permissions(_path: &Path) -> Result<()> {
+    Ok(())
+}
+
+/// See `set_dir_permissions`.
+#[cfg(windows)]
+fn set_file_permissions(_path: &Path) -> Result<()> {
+    Ok(())
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use std::io::{Error, ErrorKind};
+
+    use super::*;
+
+    #[test]
+    fn the_default_vault_does_not_roam() {
+        let path = ConfigStore::resolve_default_path().unwrap();
+        let local = std::env::var("LOCALAPPDATA").unwrap();
+        assert_eq!(path, Path::new(&local).join(r"ssh-control\config\config.enc"));
+    }
+
+    #[test]
+    fn a_rename_refused_once_is_tried_again() {
+        // As its kind, and as the code Windows gives when a scanner has the
+        // file open, which has no kind.
+        for refusal in [|| Error::from(ErrorKind::PermissionDenied), || Error::from_raw_os_error(32)] {
+            let mut attempts = 0;
+            let result = retry_while_held(|| {
+                attempts += 1;
+                if attempts == 1 { Err(refusal()) } else { Ok(()) }
+            });
+            assert!(result.is_ok());
+            assert_eq!(attempts, 2);
+        }
+    }
+
+    #[test]
+    fn a_refusal_that_lasts_is_reported_as_it_is() {
+        let result = retry_while_held(|| Err(Error::from(ErrorKind::PermissionDenied)));
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn any_other_error_is_not_worth_a_second_try() {
+        let mut attempts = 0;
+        let result = retry_while_held(|| {
+            attempts += 1;
+            Err(Error::from(ErrorKind::NotFound))
+        });
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::NotFound);
+        assert_eq!(attempts, 1);
+    }
+
+    /// The real thing rather than an injected error: a handle that does not
+    /// share deletion, held for part of the retry budget.
+    #[test]
+    fn the_vault_is_saved_once_a_scanner_lets_go_of_it() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        const FILE_SHARE_READ: u32 = 1;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.enc");
+        fs::write(&path, b"old").unwrap();
+        let scanner = fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(&path).unwrap();
+        assert!(fs::rename(tmp_sibling(&path), &path).is_err());
+
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(80));
+            drop(scanner);
+        });
+        write_file_atomic(&path, b"new").expect("the save should outlast the scan");
+        release.join().unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+    }
 }

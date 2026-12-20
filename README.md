@@ -35,19 +35,22 @@ so `vim`, `htop`, `tmux` and Ctrl+C behave exactly as they would under plain
 
 ## Platform
 
-Unix only — Linux, macOS and the BSDs. The PTY bridge is built on unix signals
-and non-blocking file descriptors, so the crate does not compile on Windows and
-says so rather than failing somewhere confusing. Packaging is deb, rpm, Arch and
-a portable tarball.
+Linux, macOS, the BSDs, and Windows 10 1809 or later. Packaging is deb, rpm,
+Arch, a portable tarball and a Windows zip. Elsewhere, build it from source.
+
+On Windows, [Windows Terminal](https://aka.ms/terminal) is the recommended place
+to run it. The older console window understands the same escape sequences, but
+has had less testing. See also [On Windows](#on-windows).
 
 ## Install
 
 ### Prebuilt packages
 
-Every tagged release publishes `.deb`, `.rpm`, Arch `.pkg.tar.zst` and a plain
-tarball on the [releases page](https://github.com/Muhammededgn/ssh-control/releases),
-alongside a `SHA256SUMS` file. The binaries are built against glibc 2.36, so
-they run on Debian 12+, Ubuntu 22.04+ and Fedora 37+.
+Every tagged release publishes `.deb`, `.rpm`, Arch `.pkg.tar.zst`, a plain
+tarball and a Windows zip on the
+[releases page](https://github.com/Muhammededgn/ssh-control/releases), alongside
+a `SHA256SUMS` file. The Linux binaries are built against glibc 2.36, so they run
+on Debian 12+, Ubuntu 22.04+ and Fedora 37+.
 
 ```sh
 # Debian / Ubuntu
@@ -64,6 +67,23 @@ tar xzf ssh-control-0.2.0-x86_64-linux.tar.gz
 sudo install -Dm755 ssh-control-0.2.0-x86_64-linux/ssh-control /usr/local/bin/ssh-control
 ```
 
+### Windows
+
+Download `ssh-control-<version>-x86_64-windows.zip` from the
+[releases page](https://github.com/Muhammededgn/ssh-control/releases), unpack it
+anywhere, and run `ssh-control.exe` from a terminal. There is nothing to install
+and no runtime to add.
+
+The exe is not signed, so a copy downloaded with a browser gets the "Windows
+protected your PC" prompt on its first run. Check the zip against `SHA256SUMS`
+from the same release before you allow it:
+
+```powershell
+$zip = "ssh-control-0.7.0-x86_64-windows.zip"
+(Get-FileHash $zip).Hash -eq (Select-String $zip SHA256SUMS).Line.Split()[0]
+Unblock-File $zip   # before unpacking, and only after a True above
+```
+
 ### Arch, from source
 
 ```sh
@@ -77,8 +97,36 @@ cargo build --release
 ./target/release/ssh-control
 ```
 
-Requires a Rust toolchain (edition 2024), CMake, a C compiler, and a unix-like
-OS. CMake and the C compiler are for `aws-lc-sys`, which `russh` depends on.
+Requires Rust 1.89 or later, and CMake and a C compiler on unix. On Windows it is
+the C++ build tools of Visual Studio, and the result is
+`target\release\ssh-control.exe`. CMake and
+the C compiler are for `aws-lc-sys`, which `russh` depends on.
+
+## On Windows
+
+**ssh agent.** A server set to agent authentication uses the first of these that
+answers: the named pipe in `SSH_AUTH_SOCK`, the OpenSSH Authentication Agent that
+comes with Windows, then Pageant or anything that stands in for it. The one that
+comes with Windows is disabled at first. From an administrator PowerShell:
+
+```powershell
+Set-Service ssh-agent -StartupType Automatic
+Start-Service ssh-agent
+```
+
+and then `ssh-add` your key.
+
+**Downloads.** A Linux server can have files that Windows cannot, such as
+`a:b`, `NUL` or `notes.`, and files whose names would lead out of the directory
+you are downloading to. Those are skipped and named when the transfer ends.
+`README` and `readme` are one file on Windows and on most Macs, so a download
+with both asks before the second replaces the first.
+
+**Drives.** In the file browser, `Backspace` at the root of a drive lists the
+drives.
+
+**Keys.** `Ctrl+Enter` saves a form on terminals that can tell it from `Enter`;
+`Ctrl+S` does on all of them.
 
 ## Usage
 
@@ -158,8 +206,18 @@ two-factor / TOTP modes.
 
 ## Files
 
-Everything lives in your platform config directory (`~/.config/ssh-control` on
-Linux), created `0700` with `0600` files:
+Everything lives in one directory:
+
+| Platform | Directory |
+|---|---|
+| Linux, BSD | `~/.config/ssh-control` |
+| macOS | `~/Library/Application Support/ssh-control` |
+| Windows | `%LOCALAPPDATA%\ssh-control\config` |
+
+On unix it is created `0700` with `0600` files. On Windows nothing is set: the
+directory is inside your profile and inherits its access list, which lets in
+you, SYSTEM and the Administrators group. If you move the vault out of your
+profile with `--config`, its new directory decides who can read it.
 
 | File | Contents |
 |---|---|
@@ -178,7 +236,8 @@ last-writer-wins — add a server in one, save in the other, and the first edit
 would be gone with nothing to show for it. The second instance is refused with
 an explicit message instead. The lock is taken the first time a vault is
 actually opened, so a window sitting on the password screen blocks nothing, and
-it is an advisory `flock`, so a crash releases it rather than stranding it.
+it belongs to the process (`flock`, or `LockFileEx` on Windows), so a crash
+releases it rather than stranding it.
 
 ## Security model
 
@@ -208,8 +267,10 @@ something cheap fails the authentication tag rather than silently weakening the
 derivation.
 
 **Modes 1 and 4 bind the vault to this machine.** Their key material lives in
-the OS credential store (Secret Service on Linux, Keychain on macOS), *outside*
-the config directory. Copy the vault elsewhere and that key does not come with
+the OS credential store (Secret Service on Linux, Keychain on macOS, Credential
+Manager on Windows), *outside* the config directory. On Windows the entry is
+called `<vault-id>.ssh-control` and is stored for this machine only, so it does
+not follow a roaming profile. Copy the vault elsewhere and that key does not come with
 it, so the copy falls back to the password — which is exactly why mode 4 keeps
 one. These two modes are offered only when a credential store is actually
 reachable; on a headless server there usually is none, and the setup screen says
