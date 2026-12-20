@@ -164,6 +164,8 @@ pub struct Strings {
     /// replaces the hint line while it owns the keyboard.
     pub file_browser_path_prompt: &'static str,
     pub file_browser_empty: &'static str,
+    /// Stands where a pane's path would, on the list of Windows drives.
+    pub file_browser_drives: &'static str,
     pub file_browser_not_connected: &'static str,
     pub sftp_error_prefix: &'static str,
 
@@ -181,6 +183,7 @@ pub struct Strings {
     /// Before the name of something that was not downloaded because of it.
     pub transfer_invalid_name_prefix: &'static str,
     pub transfer_nothing_selected: &'static str,
+    pub transfer_at_drives: &'static str,
     pub overwrite_title: &'static str,
     pub overwrite_exists_prefix: &'static str,
     pub overwrite_exists_suffix: &'static str,
@@ -500,6 +503,7 @@ pub static EN: Strings = Strings {
     file_browser_hint: "Tab: switch pane  Enter: open  Backspace: up  g: go to path  Space: mark  t: transfer  r: refresh  .: hidden  Esc: back  ?: help",
     file_browser_path_prompt: "Go to: ",
     file_browser_empty: "(empty)",
+    file_browser_drives: "Drives",
     file_browser_not_connected: "(not connected)",
     sftp_error_prefix: "sftp: ",
 
@@ -513,6 +517,7 @@ pub static EN: Strings = Strings {
     transfer_failed_prefix: "failed: ",
     transfer_invalid_name_prefix: "skipped, not a valid file name here: ",
     transfer_nothing_selected: "nothing selected to transfer",
+    transfer_at_drives: "open a drive on the local side first",
     overwrite_title: " File exists ",
     overwrite_exists_prefix: "",
     overwrite_exists_suffix: " already exists at the destination.",
@@ -822,6 +827,7 @@ pub static TR: Strings = Strings {
     file_browser_hint: "Tab: bölme değiştir  Enter: aç  Backspace: üst  g: yola git  Space: işaretle  t: aktar  r: yenile  .: gizli  Esc: geri  ?: yardım",
     file_browser_path_prompt: "Şu yola git: ",
     file_browser_empty: "(boş)",
+    file_browser_drives: "Sürücüler",
     file_browser_not_connected: "(bağlı değil)",
     sftp_error_prefix: "sftp: ",
 
@@ -835,6 +841,7 @@ pub static TR: Strings = Strings {
     transfer_failed_prefix: "başarısız: ",
     transfer_invalid_name_prefix: "atlandı, burada geçerli bir dosya adı değil: ",
     transfer_nothing_selected: "aktarılacak bir şey seçilmedi",
+    transfer_at_drives: "önce yerel tarafta bir sürücü açın",
     overwrite_title: " Dosya mevcut ",
     overwrite_exists_prefix: "",
     overwrite_exists_suffix: " hedefte zaten var.",
@@ -1144,6 +1151,7 @@ pub static ES: Strings = Strings {
     file_browser_hint: "Tab: cambiar panel  Enter: abrir  Backspace: subir  g: ir a ruta  Space: marcar  t: transferir  r: recargar  .: ocultos  Esc: volver  ?: ayuda",
     file_browser_path_prompt: "Ir a: ",
     file_browser_empty: "(vacío)",
+    file_browser_drives: "Unidades",
     file_browser_not_connected: "(sin conexión)",
     sftp_error_prefix: "sftp: ",
 
@@ -1157,6 +1165,7 @@ pub static ES: Strings = Strings {
     transfer_failed_prefix: "falló: ",
     transfer_invalid_name_prefix: "omitido, aquí no es un nombre de archivo válido: ",
     transfer_nothing_selected: "no hay nada seleccionado para transferir",
+    transfer_at_drives: "abra primero una unidad en el lado local",
     overwrite_title: " El archivo existe ",
     overwrite_exists_prefix: "",
     overwrite_exists_suffix: " ya existe en el destino.",
@@ -1466,6 +1475,7 @@ pub static RU: Strings = Strings {
     file_browser_hint: "Tab: сменить панель  Enter: открыть  Backspace: вверх  g: перейти к пути  Space: отметить  t: передать  r: обновить  .: скрытые  Esc: назад  ?: справка",
     file_browser_path_prompt: "Перейти к: ",
     file_browser_empty: "(пусто)",
+    file_browser_drives: "Диски",
     file_browser_not_connected: "(нет подключения)",
     sftp_error_prefix: "sftp: ",
 
@@ -1479,6 +1489,7 @@ pub static RU: Strings = Strings {
     transfer_failed_prefix: "не удалось: ",
     transfer_invalid_name_prefix: "пропущено, здесь это недопустимое имя файла: ",
     transfer_nothing_selected: "нечего передавать",
+    transfer_at_drives: "сначала откройте диск на локальной стороне",
     overwrite_title: " Файл существует ",
     overwrite_exists_prefix: "",
     overwrite_exists_suffix: " уже существует в назначении.",

@@ -43,7 +43,7 @@ use crate::tui::setup::{SetupOutcome, SetupState, StoredCredentials};
 use crate::tui::theme::{self, Theme};
 use crate::tui::totp_prompt::{TotpPromptOutcome, TotpPromptState};
 use crate::ssh::{sftp, transfer};
-use crate::tui::file_browser::{BrowserEntry, FileBrowserOutcome, FileBrowserState, Side, TransferProgress};
+use crate::tui::file_browser::{self, BrowserEntry, FileBrowserOutcome, FileBrowserState, Side, TransferProgress};
 use crate::tui::help::{HelpState, HelpTopic};
 use crate::tui::overwrite::{Decision, OverwriteChoice, OverwriteState};
 use crate::tui::totp_unlock::{TotpUnlockOutcome, TotpUnlockState};
@@ -3013,7 +3013,7 @@ impl App {
         // point in the tree from an absolute path like `/opt`, and the one
         // place `Backspace` has the most steps to climb out of. A remembered
         // directory still wins; only the fallback moved.
-        let local_cwd = last_local.map(PathBuf::from).filter(|p| p.is_dir()).unwrap_or_else(|| PathBuf::from("/"));
+        let local_cwd = last_local.map(PathBuf::from).filter(|p| p.is_dir()).unwrap_or_else(file_browser::default_local_dir);
 
         // Taken out so the futures below borrow a local and the redraw can have
         // `&mut self`; put back once they are done. The same move
@@ -3157,6 +3157,12 @@ impl App {
 
         if sources.is_empty() || self.remote.as_ref().is_none_or(|r| r.server_id != browser.server_id) {
             browser.status = Some(strings.transfer_nothing_selected.to_string());
+            self.put_browser(browser);
+            return Ok(());
+        }
+
+        if browser.at_drives() {
+            browser.status = Some(strings.transfer_at_drives.to_string());
             self.put_browser(browser);
             return Ok(());
         }
