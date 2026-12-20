@@ -46,6 +46,11 @@ zeroize = "1.9.0"
 libc = "0.2.189"
 rustix = { version = "1.1.4", features = ["fs"] }
 
+[target.'cfg(windows)'.dependencies]
+# The console behind the full-screen session: `crossterm` reads keys, and that
+# session needs the bytes.
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_System_Console", "Win32_System_Threading"] }
+
 [dev-dependencies]
 tempfile = "3.27.0"
 
