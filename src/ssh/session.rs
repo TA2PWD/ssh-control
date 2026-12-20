@@ -367,7 +367,11 @@ async fn connect_agent() -> Result<Agent> {
             return Ok(agent.dynamic());
         }
     }
-    if let Ok(agent) = AgentClient::connect_pageant().await {
+    // Connecting to Pageant also succeeds when there is none: it is reached
+    // through a window, which is first looked for when there is a request.
+    if let Ok(mut agent) = AgentClient::connect_pageant().await
+        && agent.request_identities().await.is_ok()
+    {
         return Ok(agent.dynamic());
     }
 
