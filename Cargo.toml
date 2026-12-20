@@ -4,7 +4,7 @@ version = "0.6.0"
 edition = "2024"
 # `File::try_lock`, which is what holds the vault lock.
 rust-version = "1.89"
-description = "Local, encrypted SSH connection manager with an interactive TUI (unix only)"
+description = "Local, encrypted SSH connection manager with an interactive TUI"
 authors = ["R.M. Emin \"Toyar\" Doğan"]
 license = "MIT"
 readme = "README.md"
