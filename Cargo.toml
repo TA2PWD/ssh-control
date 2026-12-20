@@ -2,6 +2,8 @@
 name = "ssh-control"
 version = "0.6.0"
 edition = "2024"
+# `File::try_lock`, which is what holds the vault lock.
+rust-version = "1.89"
 description = "Local, encrypted SSH connection manager with an interactive TUI (unix only)"
 authors = ["R.M. Emin \"Toyar\" Doğan"]
 license = "MIT"
@@ -24,14 +26,10 @@ directories = "6.0.0"
 getrandom = "0.4.3"
 hkdf = "0.13.0"
 keyring = "4.1.6"
-# Only for the fatal-signal teardown in `terminal`: resetting a signal's
-# disposition to the default and re-raising it is not something `rustix` exposes
-# outside its explicitly unstable `runtime` module.
-libc = "0.2.189"
 qrcode = { version = "0.14.1", default-features = false }
 ratatui = "0.30.2"
 russh = "0.62.5"
-rustix = { version = "1.1.4", features = ["fs"] }
+
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
 sha2 = "0.11.0"
@@ -40,6 +38,13 @@ tokio = { version = "1.53.1", features = ["rt-multi-thread", "macros", "net", "t
 totp-rs = { version = "5.7.2", features = ["gen_secret", "otpauth", "zeroize"] }
 uuid = { version = "1.24.0", features = ["v4", "serde"] }
 zeroize = "1.9.0"
+
+[target.'cfg(unix)'.dependencies]
+# Only for the fatal-signal teardown in `terminal`: resetting a signal's
+# disposition to the default and re-raising it is not something `rustix` exposes
+# outside its explicitly unstable `runtime` module.
+libc = "0.2.189"
+rustix = { version = "1.1.4", features = ["fs"] }
 
 [dev-dependencies]
 tempfile = "3.27.0"

@@ -77,8 +77,8 @@ cargo build --release
 ./target/release/ssh-control
 ```
 
-Requires a Rust toolchain (edition 2024), CMake, a C compiler, and a unix-like
-OS. CMake and the C compiler are for `aws-lc-sys`, which `russh` depends on.
+Requires Rust 1.89 or later, CMake, a C compiler, and a unix-like OS. CMake and
+the C compiler are for `aws-lc-sys`, which `russh` depends on.
 
 ## Usage
 
