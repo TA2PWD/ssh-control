@@ -47,6 +47,9 @@ libc = "0.2.189"
 rustix = { version = "1.1.4", features = ["fs"] }
 
 [target.'cfg(windows)'.dependencies]
+# What `keyring` wraps. Only named for the one thing it does not pass on: that
+# an entry stays on this machine.
+keyring-core = "1.0.0"
 # The console behind the full-screen session, since `crossterm` reads keys and
 # that session needs the bytes, and the list of drives in the file browser.
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_Threading"] }

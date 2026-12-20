@@ -56,9 +56,16 @@ pub struct ConfigStore {
 }
 
 impl ConfigStore {
+    /// Where the vault is without a `--config`. Never to be changed: a vault
+    /// that is somewhere else looks like a first run.
+    ///
+    /// "Local" only means something on Windows, where the plain config
+    /// directory is the one that roams with a domain profile. A vault bound to
+    /// this device has no business on another, and elsewhere the two are one
+    /// directory.
     pub fn resolve_default_path() -> Result<PathBuf> {
         let dirs = ProjectDirs::from("", "", "ssh-control").ok_or(AppError::NoConfigDir)?;
-        Ok(dirs.config_dir().join(CONFIG_FILE_NAME))
+        Ok(dirs.config_local_dir().join(CONFIG_FILE_NAME))
     }
 
     pub fn new(path: PathBuf) -> Self {
@@ -435,6 +442,13 @@ mod tests {
     use std::io::{Error, ErrorKind};
 
     use super::*;
+
+    #[test]
+    fn the_default_vault_does_not_roam() {
+        let path = ConfigStore::resolve_default_path().unwrap();
+        let local = std::env::var("LOCALAPPDATA").unwrap();
+        assert_eq!(path, Path::new(&local).join(r"ssh-control\config\config.enc"));
+    }
 
     #[test]
     fn a_rename_refused_once_is_tried_again() {

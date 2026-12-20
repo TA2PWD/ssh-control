@@ -3532,6 +3532,7 @@ dependencies = [
  "getrandom 0.4.3",
  "hkdf 0.13.0",
  "keyring",
+ "keyring-core",
  "libc",
  "qrcode",
  "ratatui",
