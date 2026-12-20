@@ -248,9 +248,53 @@ fn restore(undo: &Undo) {
 /// that a terminal may report releases as well.
 pub fn read_key() -> Result<Option<KeyEvent>> {
     Ok(match event::read().map_err(AppError::Io)? {
-        Event::Key(key) if key.kind == KeyEventKind::Press => Some(familiar(key)),
+        Event::Key(key) if key.kind == KeyEventKind::Press => Some(familiar(without_altgr(key))),
         _ => None,
     })
+}
+
+/// Takes `Ctrl` and `Alt` off a character that was typed with `AltGr`.
+///
+/// Windows reports `AltGr` as the two of them held together. On a Turkish
+/// keyboard `[` takes `AltGr`, and a `Ctrl+[` is `Esc`, so a password with a
+/// bracket in it closed the form. A pasted `i` comes the same way there, and a
+/// `Ctrl+I` is `Tab`.
+///
+/// `Ctrl+Alt` with a letter is also something to press on purpose, in a session
+/// pane, so for those the keyboard layout is asked which of the two it was.
+fn without_altgr(mut key: KeyEvent) -> KeyEvent {
+    let both = KeyModifiers::CONTROL | KeyModifiers::ALT;
+    if cfg!(windows)
+        && let KeyCode::Char(c) = key.code
+        && key.modifiers.contains(both)
+        && (!c.is_ascii_alphabetic() || takes_altgr(c))
+    {
+        key.modifiers.remove(both);
+    }
+    key
+}
+
+#[cfg(not(windows))]
+fn takes_altgr(_c: char) -> bool {
+    false
+}
+
+/// Whether the keyboard layout types this character with `AltGr`.
+#[cfg(windows)]
+fn takes_altgr(c: char) -> bool {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::VkKeyScanW;
+
+    /// `Ctrl` and `Alt`, in the high byte, which is all ones for a character
+    /// that is not on the layout at all.
+    const CTRL_ALT: u8 = 2 | 4;
+
+    let mut units = [0; 2];
+    let [unit] = *c.encode_utf16(&mut units) else {
+        return true;
+    };
+    // SAFETY: takes a number and returns one.
+    let [_, shift] = unsafe { VkKeyScanW(unit) }.to_le_bytes();
+    shift & CTRL_ALT == CTRL_ALT
 }
 
 /// Undoes what `enhance_keys` changes about keys that worked without it.
@@ -305,6 +349,21 @@ mod tests {
         assert_eq!(ctrl('ы'), (KeyCode::Char('s'), KeyModifiers::CONTROL));
         assert_eq!(ctrl('с'), (KeyCode::Char('c'), KeyModifiers::CONTROL));
         assert_eq!(ctrl('ь'), (KeyCode::Enter, KeyModifiers::NONE));
+    }
+
+    /// As Windows reports them, next to a `Ctrl` that is one.
+    #[cfg(windows)]
+    #[test]
+    fn a_character_typed_with_altgr_is_text() {
+        let press = |c, modifiers| {
+            let key = familiar(without_altgr(KeyEvent::new(KeyCode::Char(c), modifiers)));
+            (key.code, key.modifiers)
+        };
+        for c in ['[', '@', '{', '\\', '€', 'ą'] {
+            assert_eq!(press(c, KeyModifiers::CONTROL | KeyModifiers::ALT), (KeyCode::Char(c), KeyModifiers::NONE));
+        }
+        assert_eq!(press('[', KeyModifiers::CONTROL), (KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(press('b', KeyModifiers::ALT), (KeyCode::Char('b'), KeyModifiers::ALT));
     }
 
     /// Text is text, and the key this was all for arrives as it is.

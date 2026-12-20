@@ -54,8 +54,9 @@ aws-lc-rs = { version = "1.18.0", default-features = false, features = ["prebuil
 # an entry stays on this machine.
 keyring-core = "1.0.0"
 # The console behind the full-screen session, since `crossterm` reads keys and
-# that session needs the bytes, and the list of drives in the file browser.
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_Threading"] }
+# that session needs the bytes, the list of drives in the file browser, and
+# which characters the keyboard layout types with `AltGr`.
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse"] }
 
 [dev-dependencies]
 tempfile = "3.27.0"
