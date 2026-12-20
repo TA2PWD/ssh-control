@@ -3525,6 +3525,7 @@ dependencies = [
  "aes-gcm",
  "alacritty_terminal",
  "argon2 0.5.3",
+ "aws-lc-rs",
  "base64 0.23.1",
  "clap",
  "crossterm",

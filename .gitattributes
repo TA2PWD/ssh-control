@@ -1,0 +1,3 @@
+# Without this a checkout on Windows turns every file into CRLF, which the
+# PKGBUILD and the shell scripts do not survive.
+* text=auto eol=lf

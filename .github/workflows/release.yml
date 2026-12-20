@@ -11,9 +11,9 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  # Gate. Nothing is built or published unless this passes.
+  # Gate, together with `test`. Nothing is built or published unless both pass.
   verify:
-    name: Verify
+    name: Verify version
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.version.outputs.version }}
@@ -53,6 +53,18 @@ jobs:
           fi
           echo "version=$tag" >> "$GITHUB_OUTPUT"
 
+  # A job of its own rather than a matrix on `verify`: the outputs of a matrix
+  # job are whatever its last leg happened to write.
+  test:
+    name: Clippy + tests (${{ matrix.os }})
+    needs: verify
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v7
+
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -70,7 +82,7 @@ jobs:
   # start on Debian 12 / Ubuntu 22.04. One binary feeds all three formats.
   linux-packages:
     name: tar.gz + deb + rpm
-    needs: verify
+    needs: [verify, test]
     runs-on: ubuntu-latest
     container: debian:bookworm
     env:
@@ -125,7 +137,7 @@ jobs:
 
   arch-package:
     name: Arch pkg.tar.zst
-    needs: verify
+    needs: [verify, test]
     runs-on: ubuntu-latest
     container: archlinux:base-devel
     steps:

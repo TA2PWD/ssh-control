@@ -13,8 +13,13 @@ env:
 
 jobs:
   test:
-    name: Clippy + tests
-    runs-on: ubuntu-latest
+    name: Clippy + tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      # A failure on one platform says nothing about the other.
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
     steps:
       - uses: actions/checkout@v7
 
@@ -22,8 +27,8 @@ jobs:
         with:
           components: clippy
 
-      # russh pulls in aws-lc-sys, which compiles a sizeable C library through
-      # CMake. Without this cache every run pays for it again.
+      # russh pulls in aws-lc-sys, which compiles a sizeable C library. Without
+      # this cache every run pays for it again.
       - uses: Swatinem/rust-cache@v2
 
       - name: Clippy
